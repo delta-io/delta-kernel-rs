@@ -142,7 +142,7 @@ impl ScanLogReplayProcessor {
     const REMOVE_DV_START_INDEX: usize = 9; // Start position of remove deletion vector columns
 
     /// Create a new [`ScanLogReplayProcessor`] instance
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         engine: &dyn Engine,
         state_info: Arc<StateInfo>,
         checkpoint_info: CheckpointReadInfo,
@@ -660,7 +660,7 @@ pub(crate) fn scan_row_schema_with_parsed_columns(
 
 /// Builds the final `stats_parsed` projection for log replay.
 ///
-/// [`ScanLogReplayProcessor::new`] calls this after its commit and checkpoint
+/// [`ScanLogReplayProcessor::try_new`] calls this after its commit and checkpoint
 /// transforms have established the internal metadata schema. It returns no evaluator when that
 /// schema already matches the consumer-facing schema.
 fn build_stats_output_projection(
@@ -872,11 +872,10 @@ impl ScanLogReplayProcessor {
             );
             let result = visitor.visit_rows_of(actions.as_ref());
             result.map_err(|error| {
-                if visitor.partition_parse_failed {
-                    partition_value_error(error)
-                } else {
-                    Error::Kernel(error)
+                if !visitor.partition_parse_failed {
+                    return Error::Kernel(error);
                 }
+                partition_value_error(error)
             })?;
             (
                 visitor.selection_vector,
@@ -956,7 +955,7 @@ pub(crate) fn scan_action_iter<I>(
 where
     I: KernelResultIterator<ActionsBatch>,
 {
-    let mut processor = ScanLogReplayProcessor::new(
+    let mut processor = ScanLogReplayProcessor::try_new(
         engine,
         state_info,
         checkpoint_info,
@@ -1139,7 +1138,7 @@ mod tests {
         )
         .unwrap();
         state.skip_row_transforms = skip_row_transforms;
-        let mut processor = ScanLogReplayProcessor::new(
+        let mut processor = ScanLogReplayProcessor::try_new(
             &engine,
             Arc::new(state),
             test_checkpoint_info(),
@@ -1207,7 +1206,7 @@ mod tests {
         // Build a normal replay processor so only the transform's retry behavior is replaced.
         let engine = SyncEngine::new();
         let schema = schema_ref! { nullable "value": INTEGER };
-        let mut processor = ScanLogReplayProcessor::new(
+        let mut processor = ScanLogReplayProcessor::try_new(
             &engine,
             Arc::new(get_simple_state_info(schema, vec![]).unwrap()),
             test_checkpoint_info(),
@@ -1277,8 +1276,7 @@ mod tests {
             nullable "value": INTEGER,
             nullable "date": DATE,
         };
-        let partition_cols = vec!["date".to_string()];
-        let state_info = get_simple_state_info(schema, partition_cols).unwrap();
+        let state_info = get_simple_state_info(schema, vec!["date".to_string()]).unwrap();
         let batch = vec![add_batch_with_partition_col(COMMIT_READ_SCHEMA.clone())];
         let (iter, _metrics) = scan_action_iter(
             &SyncEngine::new(),
@@ -1316,8 +1314,7 @@ mod tests {
         }
 
         for res in iter {
-            let scan_metadata = res.unwrap();
-            let transforms = scan_metadata.scan_file_transforms;
+            let transforms = res.unwrap().scan_file_transforms;
             // in this case we have a metadata action first and protocol 3rd, so we expect 4 items,
             // the first and 3rd being a `None`
             assert_eq!(transforms.len(), 4, "Should have 4 transforms");
@@ -1376,30 +1373,28 @@ mod tests {
         .unwrap();
 
         for res in iter {
-            let scan_metadata = res.unwrap();
-            let transforms = scan_metadata.scan_file_transforms;
+            let transforms = res.unwrap().scan_file_transforms;
             assert_eq!(transforms.len(), 1, "Should have 1 transform");
-            if let Some(Expr::StructPatch(patch)) = transforms[0].as_ref().map(Arc::as_ref) {
-                assert!(patch.input_path.is_none());
-                let row_id_patch = patch
-                    .field_patches
-                    .get("row_id_col")
-                    .expect("Should have row_id_col patch");
-                assert!(!row_id_patch.keep_input);
-                assert_eq!(row_id_patch.insertions.len(), 1);
-                let expr = &row_id_patch.insertions[0];
-                let expected_expr = Arc::new(Expr::coalesce([
-                    col!("row_id_col"),
-                    Expr::binary(
-                        BinaryExpressionOp::Plus,
-                        lit(42i64),
-                        col!("row_indexes_for_row_id_0"),
-                    ),
-                ]));
-                assert_eq!(expr, &expected_expr);
-            } else {
+            let Some(Expr::StructPatch(patch)) = transforms[0].as_ref().map(Arc::as_ref) else {
                 panic!("Should have been a StructPatch expression");
-            }
+            };
+            assert!(patch.input_path.is_none());
+            let row_id_patch = patch
+                .field_patches
+                .get("row_id_col")
+                .expect("Should have row_id_col patch");
+            assert!(!row_id_patch.keep_input);
+            assert_eq!(row_id_patch.insertions.len(), 1);
+            let expr = &row_id_patch.insertions[0];
+            let expected_expr = Arc::new(Expr::coalesce([
+                col!("row_id_col"),
+                Expr::binary(
+                    BinaryExpressionOp::Plus,
+                    lit(42i64),
+                    col!("row_indexes_for_row_id_0"),
+                ),
+            ]));
+            assert_eq!(expr, &expected_expr);
         }
     }
 
@@ -1484,8 +1479,7 @@ mod tests {
 
         let mut found_add = false;
         for res in iter {
-            let scan_metadata = res.unwrap();
-            scan_metadata
+            res.unwrap()
                 .visit_scan_files((), |_: &mut (), scan_file: ScanFile| {
                     assert!(scan_file.stats.is_none());
                 })

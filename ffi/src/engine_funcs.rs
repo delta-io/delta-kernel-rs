@@ -93,12 +93,11 @@ fn read_result_next_impl(
         engine_data: Handle<ExclusiveEngineData>,
     ),
 ) -> KernelResult<bool> {
-    if let Some(data) = iter.data.next().transpose()? {
-        (engine_visitor)(engine_context, data.into());
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    let Some(data) = iter.data.next().transpose()? else {
+        return Ok(false);
+    };
+    (engine_visitor)(engine_context, data.into());
+    Ok(true)
 }
 
 /// Free the memory from the passed read result iterator

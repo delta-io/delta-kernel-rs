@@ -170,8 +170,7 @@ mod tests {
     use crate::table_changes::scan_file::{CdfScanFile, CdfScanFileType};
 
     fn treemap_to_dv_descriptor(map: RoaringTreemap) -> DeletionVectorDescriptor {
-        let buf = Vec::new();
-        let mut writer = buf.writer();
+        let mut writer = Vec::new().writer();
         let magic: u32 = 1681511377;
         writer.write_all(&magic.to_le_bytes()).unwrap();
         map.serialize_into(&mut writer).unwrap();

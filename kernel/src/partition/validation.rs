@@ -23,6 +23,8 @@
 //!   null partition value.
 use std::collections::HashMap;
 
+use itertools::Itertools;
+
 use crate::expressions::Scalar;
 use crate::partition::serialization::would_serialize_to_null;
 use crate::schema::{DataType, StructType};
@@ -171,14 +173,10 @@ fn validate_keys(
     let expected_names = expected_keys
         .iter()
         .map(|expected| expected.input_name)
-        .collect::<Vec<_>>()
         .join(", ");
     let mut entries = partition_values.into_iter().collect::<Vec<_>>();
     entries.sort_unstable_by(|(left_name, _), (right_name, _)| left_name.cmp(right_name));
-    let provided_names = entries
-        .iter()
-        .map(|(name, _)| name.clone())
-        .collect::<Vec<_>>();
+    let provided_names = entries.iter().map(|(name, _)| name.clone()).collect_vec();
 
     let mut normalized = HashMap::with_capacity(entries.len());
     for (key, value) in entries {
@@ -304,8 +302,7 @@ mod tests {
 
     fn assert_type_ok(data_type: DataType, value: Scalar) {
         let schema = schema! { not_null "p": (data_type) };
-        let values = HashMap::from([("p".to_string(), value)]);
-        validate_types(&schema, &values).unwrap();
+        validate_types(&schema, &HashMap::from([("p".to_string(), value)])).unwrap();
     }
 
     fn assert_type_err(data_type: DataType, value: Scalar) -> String {
@@ -318,8 +315,7 @@ mod tests {
     /// since null scalars are only valid for nullable partition columns.
     fn assert_type_ok_nullable(data_type: DataType, value: Scalar) {
         let schema = schema! { nullable "p": (data_type) };
-        let values = HashMap::from([("p".to_string(), value)]);
-        validate_types(&schema, &values).unwrap();
+        validate_types(&schema, &HashMap::from([("p".to_string(), value)])).unwrap();
     }
 
     // ============================================================================
@@ -360,8 +356,7 @@ mod tests {
     #[test]
     fn test_validate_partition_keys_empty_columns_and_values_returns_ok() {
         let cols: Vec<String> = vec![];
-        let values = HashMap::new();
-        let result = validate_logical_keys(&cols, values).unwrap();
+        let result = validate_logical_keys(&cols, HashMap::new()).unwrap();
         assert!(result.is_empty());
     }
 
@@ -371,8 +366,7 @@ mod tests {
         let values = HashMap::from([("year".to_string(), Scalar::Integer(2024))]);
         let result = validate_logical_keys(&cols, values);
         assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("missing partition column 'region'"), "{err}");
+        test_utils::assert_result_error_with_message(result, "missing partition column 'region'");
     }
 
     #[test]
@@ -384,8 +378,7 @@ mod tests {
         ]);
         let result = validate_logical_keys(&cols, values);
         assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("unknown partition column 'region'"), "{err}");
+        test_utils::assert_result_error_with_message(result, "unknown partition column 'region'");
     }
 
     #[test]

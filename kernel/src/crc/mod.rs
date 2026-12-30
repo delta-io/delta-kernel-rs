@@ -872,10 +872,9 @@ mod tests {
 
     #[test]
     fn ser_partial_dm_and_partial_txns_serialize_to_null() {
-        let crc = crc_with(
-            SetTransactionState::Partial(HashMap::new()),
-            DomainMetadataState::Partial(HashMap::new()),
-        );
+        let transactions = SetTransactionState::Partial(HashMap::new());
+        let domains = DomainMetadataState::Partial(HashMap::new());
+        let crc = crc_with(transactions, domains);
         let json = serde_json::to_value(&crc).unwrap();
         // Partial is not authoritative for misses; persisting it would falsely promote
         // to `Complete(empty)` on the next read.
@@ -890,10 +889,9 @@ mod tests {
             "delta.rowTracking".to_string(),
             DomainMetadata::new("delta.rowTracking".to_string(), "{}".to_string()),
         );
-        let crc = crc_with(
-            SetTransactionState::Partial(HashMap::new()),
-            DomainMetadataState::Partial(partial),
-        );
+        let transactions = SetTransactionState::Partial(HashMap::new());
+        let domains = DomainMetadataState::Partial(partial);
+        let crc = crc_with(transactions, domains);
         let json = serde_json::to_value(&crc).unwrap();
         // Even non-empty Partial maps drop on serialize.
         assert!(json["domainMetadata"].is_null());
@@ -906,10 +904,9 @@ mod tests {
             "my-app".to_string(),
             SetTransaction::new("my-app".to_string(), 1, None),
         );
-        let crc = crc_with(
-            SetTransactionState::Partial(partial),
-            DomainMetadataState::Partial(HashMap::new()),
-        );
+        let transactions = SetTransactionState::Partial(partial);
+        let domains = DomainMetadataState::Partial(HashMap::new());
+        let crc = crc_with(transactions, domains);
         let json = serde_json::to_value(&crc).unwrap();
         // Even non-empty Partial maps drop on serialize.
         assert!(json["setTransactions"].is_null());
@@ -933,10 +930,9 @@ mod tests {
             DomainMetadata::new("delta.rowTracking".to_string(), "{}".to_string()),
         );
 
-        let original = crc_with(
-            SetTransactionState::Complete(txns),
-            DomainMetadataState::Complete(domains),
-        );
+        let transactions = SetTransactionState::Complete(txns);
+        let domains = DomainMetadataState::Complete(domains);
+        let original = crc_with(transactions, domains);
 
         let json_str = serde_json::to_string(&original).unwrap();
         let deserialized = Crc::try_from_json_bytes(json_str.as_bytes(), 0).unwrap();
@@ -946,10 +942,9 @@ mod tests {
 
     #[test]
     fn round_trip_empty_complete_dm_and_empty_txns() {
-        let original = crc_with(
-            SetTransactionState::Complete(HashMap::new()),
-            DomainMetadataState::Complete(HashMap::new()),
-        );
+        let transactions = SetTransactionState::Complete(HashMap::new());
+        let domains = DomainMetadataState::Complete(HashMap::new());
+        let original = crc_with(transactions, domains);
 
         let json_str = serde_json::to_string(&original).unwrap();
         let deserialized = Crc::try_from_json_bytes(json_str.as_bytes(), 0).unwrap();
@@ -969,10 +964,9 @@ mod tests {
             "delta.rowTracking".to_string(),
             DomainMetadata::new("delta.rowTracking".to_string(), "{}".to_string()),
         );
-        let original = crc_with(
-            SetTransactionState::Partial(HashMap::new()),
-            DomainMetadataState::Partial(partial),
-        );
+        let transactions = SetTransactionState::Partial(HashMap::new());
+        let domains = DomainMetadataState::Partial(partial);
+        let original = crc_with(transactions, domains);
 
         let json_str = serde_json::to_string(&original).unwrap();
         let deserialized = Crc::try_from_json_bytes(json_str.as_bytes(), 0).unwrap();
@@ -990,10 +984,9 @@ mod tests {
             "my-app".to_string(),
             SetTransaction::new("my-app".to_string(), 7, Some(1000)),
         );
-        let original = crc_with(
-            SetTransactionState::Partial(partial),
-            DomainMetadataState::Partial(HashMap::new()),
-        );
+        let transactions = SetTransactionState::Partial(partial);
+        let domains = DomainMetadataState::Partial(HashMap::new());
+        let original = crc_with(transactions, domains);
 
         let json_str = serde_json::to_string(&original).unwrap();
         let deserialized = Crc::try_from_json_bytes(json_str.as_bytes(), 0).unwrap();
@@ -1154,6 +1147,12 @@ mod tests {
 
     // ===== numMetadata / numProtocol rejection =====
 
+    #[track_caller]
+    fn assert_invalid_crc(crc: &serde_json::Value, message: &str) {
+        let result = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0);
+        test_utils::assert_result_error_with_message(result, message);
+    }
+
     /// Minimal CRC JSON with the supplied numMetadata / numProtocol values; used to construct
     /// invalid CRCs and verify rejection.
     fn crc_json_with_counts(
@@ -1271,8 +1270,7 @@ mod tests {
         let mut crc: serde_json::Value =
             serde_json::from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
         crc[field] = value;
-        let error = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap_err();
-        assert!(error.to_string().contains(message), "{error}");
+        assert_invalid_crc(&crc, message);
     }
 
     #[test]
@@ -1282,8 +1280,7 @@ mod tests {
         crc["domainMetadata"] = serde_json::json!([
             {"domain": "example", "configuration": "{}", "removed": true}
         ]);
-        let error = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap_err();
-        assert!(error.to_string().contains("tombstone"), "{error}");
+        assert_invalid_crc(&crc, "tombstone");
     }
 
     #[rstest]
@@ -1302,8 +1299,7 @@ mod tests {
             "fileCounts": file_counts,
             "totalBytes": total_bytes,
         });
-        let error = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap_err();
-        assert!(error.to_string().contains(message), "{error}");
+        assert_invalid_crc(&crc, message);
     }
 
     #[rstest]
@@ -1317,8 +1313,7 @@ mod tests {
         let mut crc: serde_json::Value =
             serde_json::from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
         crc["deletedRecordCountsHistogramOpt"] = serde_json::json!({"deletedRecordCounts": bins});
-        let error = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap_err();
-        assert!(error.to_string().contains(message), "{error}");
+        assert_invalid_crc(&crc, message);
     }
 
     #[rstest]
@@ -1328,8 +1323,7 @@ mod tests {
         let mut crc: serde_json::Value =
             serde_json::from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
         crc[field] = (-1).into();
-        let error = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap_err();
-        assert!(error.to_string().contains(field), "{error}");
+        assert_invalid_crc(&crc, field);
     }
 
     #[rstest]
@@ -1356,8 +1350,7 @@ mod tests {
         crc["deletedRecordCountsHistogramOpt"] = serde_json::json!({
             "deletedRecordCounts": [i64::MAX, 1, 0, 0, 0, 0, 0, 0, 0, 0]
         });
-        let error = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap_err();
-        assert!(error.to_string().contains("overflow"), "{error}");
+        assert_invalid_crc(&crc, "overflow");
     }
 
     #[test]
@@ -1367,8 +1360,7 @@ mod tests {
         crc["deletedRecordCountsHistogramOpt"] = serde_json::json!({
             "deletedRecordCounts": [1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         });
-        let error = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap_err();
-        assert!(error.to_string().contains("file count"), "{error}");
+        assert_invalid_crc(&crc, "file count");
     }
 
     #[rstest]
@@ -1398,8 +1390,7 @@ mod tests {
         if let Some(value) = num_deletion_vectors {
             crc["numDeletionVectorsOpt"] = value.into();
         }
-        let error = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap_err();
-        assert!(error.to_string().contains(message), "{error}");
+        assert_invalid_crc(&crc, message);
     }
 
     #[test]
@@ -1411,8 +1402,7 @@ mod tests {
             "modificationTime": 0, "dataChange": false
         });
         crc["allFiles"] = serde_json::json!([add.clone(), add]);
-        let error = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap_err();
-        assert!(error.to_string().contains("duplicate path"), "{error}");
+        assert_invalid_crc(&crc, "duplicate path");
     }
 
     #[rstest]
@@ -1464,8 +1454,7 @@ mod tests {
         crc["fileSizeHistogram"] = serde_json::json!({
             "sortedBinBoundaries": [0, 10], "fileCounts": [0, 1], "totalBytes": [0, 5]
         });
-        let error = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap_err();
-        assert!(error.to_string().contains("bins do not match"), "{error}");
+        assert_invalid_crc(&crc, "bins do not match");
     }
 
     #[test]
@@ -1559,8 +1548,7 @@ mod tests {
             "deletionVector": deletion_vector
         }]);
 
-        let error = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap_err();
-        assert!(error.to_string().contains(message), "{error}");
+        assert_invalid_crc(&crc, message);
     }
 
     #[test]
@@ -1615,8 +1603,7 @@ mod tests {
                 })
                 .collect(),
         );
-        let error = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap_err();
-        assert!(error.to_string().contains(message), "{error}");
+        assert_invalid_crc(&crc, message);
     }
 
     #[test]
@@ -1642,8 +1629,7 @@ mod tests {
             }
         ]);
 
-        let error = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap_err();
-        assert!(error.to_string().contains("overflow"), "{error}");
+        assert_invalid_crc(&crc, "overflow");
     }
 
     #[rstest]
@@ -1679,11 +1665,7 @@ mod tests {
             serde_json::from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
         crc["metadata"]["configuration"]["delta.enableInCommitTimestamps"] =
             serde_json::json!("true");
-        let error = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap_err();
-        assert!(
-            error.to_string().contains("inCommitTimestampOpt"),
-            "{error}"
-        );
+        assert_invalid_crc(&crc, "inCommitTimestampOpt");
     }
 
     #[test]

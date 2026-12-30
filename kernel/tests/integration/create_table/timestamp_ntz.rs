@@ -80,8 +80,7 @@ fn test_create_table_with_timestamp_ntz(
         assert_eq!(table_config.column_mapping_mode(), expected_mode);
     }
 
-    let read_schema = snapshot.schema();
-    let stripped = super::column_mapping::strip_column_mapping_metadata(&read_schema);
+    let stripped = super::column_mapping::strip_column_mapping_metadata(&snapshot.schema());
     assert_eq!(
         &stripped,
         schema.as_ref(),

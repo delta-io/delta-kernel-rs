@@ -396,8 +396,7 @@ fn partitioned_write_context_impl(
     build: impl FnOnce(HashMap<String, Scalar>) -> Result<BoundWriteContext>,
     partition_values: PartitionValueMap,
 ) -> Result<Handle<SharedWriteContext>> {
-    let context = build(partition_values.inner)?;
-    Ok(Arc::new(context).into())
+    Ok(Arc::new(build(partition_values.inner)?).into())
 }
 
 #[unsafe(no_mangle)]

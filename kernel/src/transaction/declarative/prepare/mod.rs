@@ -219,10 +219,8 @@ fn prepare_add_files(
         Some(info) => {
             // TODO(#4390): Preserve row-tracking metadata when recommitting an active file.
             adds = adds.prefix_sum(column_name!("stats", NUM_RECORDS), ROW_OFFSET, None)?;
-            (
-                lit(info.first_row_id) + col!(ROW_OFFSET),
-                lit(info.commit_version),
-            )
+            let row_id = lit(info.first_row_id) + col!(ROW_OFFSET);
+            (row_id, lit(info.commit_version))
         }
         None => (null_lit(DataType::LONG), null_lit(DataType::LONG)),
     };

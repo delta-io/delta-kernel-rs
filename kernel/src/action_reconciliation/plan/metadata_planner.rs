@@ -310,24 +310,19 @@ impl<'a> MetadataPlanner<'a> {
         // Only file actions require resolving checkpoint information and statistics.
         // If there are no file actions, exit early.
         if !self.actions.live_adds {
-            return Ok((
-                Arc::new(action_patch.build(&selected)?),
-                StatsKind::None,
-                false,
-            ));
+            let read_schema = Arc::new(action_patch.build(&selected)?);
+            return Ok((read_schema, StatsKind::None, false));
         }
         let file_schema = checkpoint_info
             .map(|checkpoint_info| checkpoint_info.leaf_checkpoint_schema.as_ref())
             .unwrap_or(get_all_actions_schema());
         let add_field = file_schema.field(ADD_NAME).unwrap_or(&ADD_FIELD);
-        let file_add_schema = match add_field.data_type() {
-            DataType::Struct(add) => add,
-            data_type => {
-                return Err(KernelError::schema(format!(
-                    "metadata source field '{ADD_NAME}' must be a struct, found {}",
-                    data_type.kind_name(),
-                )));
-            }
+        let data_type = add_field.data_type();
+        let DataType::Struct(file_add_schema) = data_type else {
+            return Err(KernelError::schema(format!(
+                "metadata source field '{ADD_NAME}' must be a struct, found {}",
+                data_type.kind_name(),
+            )));
         };
         let get_type_of = |name: &str| file_add_schema.field(name).map(StructField::data_type);
 
@@ -381,23 +376,21 @@ impl<'a> MetadataPlanner<'a> {
 
         // Decide what kind of partition values to read from the file by transforming `ADD_SCHEMA`
         // based on `file_schema` and `parsed_partition_schema`.
-        let (add_patch, has_struct_partitions) = match (
-            self.parsed_partition_schema.as_ref(),
-            get_type_of(PARTITION_VALUES_PARSED),
-        ) {
-            (Some(required), Some(DataType::Struct(native)))
-                if LogSegment::structs_have_compatible_types(
-                    native,
-                    required,
-                    PARTITION_VALUES_PARSED,
-                    CheckpointFieldKind::PartitionValues,
-                ) =>
-            {
+        let (add_patch, has_struct_partitions) =
+            if let (Some(required), Some(DataType::Struct(native))) = (
+                self.parsed_partition_schema.as_ref(),
+                get_type_of(PARTITION_VALUES_PARSED),
+            ) && LogSegment::structs_have_compatible_types(
+                native,
+                required,
+                PARTITION_VALUES_PARSED,
+                CheckpointFieldKind::PartitionValues,
+            ) {
                 let field = StructField::nullable(PARTITION_VALUES_PARSED, required.clone());
                 (patch.insert_after(PARTITION_VALUES, field), true)
-            }
-            _ => (patch, false),
-        };
+            } else {
+                (patch, false)
+            };
 
         let read_schema = action_patch
             .replace(

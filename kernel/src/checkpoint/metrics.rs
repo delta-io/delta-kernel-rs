@@ -181,10 +181,8 @@ pub(crate) struct CheckpointTimer<'a> {
 
 impl Drop for CheckpointTimer<'_> {
     fn drop(&mut self) {
-        self.elapsed.fetch_add(
-            u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
+        let elapsed_ns = u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.elapsed.fetch_add(elapsed_ns, Ordering::Relaxed);
     }
 }
 

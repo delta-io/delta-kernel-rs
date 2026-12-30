@@ -1,0 +1,37 @@
+id: test-error-expression
+valid:
+  - |
+    #[test]
+    fn keep() {
+        assert!(load().unwrap_err().to_string()
+            .contains("x"), "custom context");
+        assert!(other || value.err().unwrap().to_string()
+            .contains("x"));
+    }
+  - |
+    fn production() {
+        assert!(T::new(x).unwrap_err().to_string()
+            .contains("x"));
+    }
+invalid:
+  - |
+    #[test]
+    fn match_arm() {
+        match flag {
+            None => assert!(res.unwrap_err().to_string()
+                .contains("unsupported")),
+            _ => (),
+        }
+    }
+  - |
+    #[rstest]
+    fn constructor() {
+        assert!(T::new(key, f()).unwrap_err().to_string()
+            .contains("invalid"));
+    }
+  - |
+    #[test]
+    fn err_option() {
+        assert!(result.err().unwrap().to_string()
+            .contains("missing"));
+    }

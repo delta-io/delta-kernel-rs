@@ -11,7 +11,7 @@ use std::vec;
 
 use delta_kernel::actions::deletion_vector::split_vector;
 use delta_kernel::arrow::array::{
-    ArrayRef, AsArray as _, Decimal128Array, Int64Array, ListArray, RecordBatch,
+    ArrayRef, AsArray as _, Decimal128Array, Int64Array, ListArray, RecordBatch, StructArray,
     TimestampMicrosecondArray,
 };
 use delta_kernel::arrow::compute::{concat_batches, filter_record_batch};
@@ -411,8 +411,7 @@ fn read_scan_metadata(
     let scan_metadata = scan.scan_metadata(engine)?;
     let mut scan_files = vec![];
     for res in scan_metadata {
-        let scan_metadata = res?;
-        scan_files = scan_metadata.visit_scan_files(scan_files, scan_metadata_callback)?;
+        scan_files = res?.visit_scan_files(scan_files, scan_metadata_callback)?;
     }
 
     let mut batches = vec![];
@@ -504,12 +503,8 @@ fn read_table_data_str(
     predicate: Option<Pred>,
     expected: Vec<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    read_table_data(
-        path,
-        select_cols,
-        predicate,
-        expected.into_iter().map(String::from).collect(),
-    )
+    let expected = expected.into_iter().map(String::from).collect();
+    read_table_data(path, select_cols, predicate, expected)
 }
 
 #[test]
@@ -589,9 +584,7 @@ fn table_for_numbers(nums: Vec<u32>) -> Vec<String> {
     .into_iter()
     .map(String::from)
     .collect();
-    for num in nums.iter() {
-        res.push(format!("| {num}.{num}     | {num}      |"));
-    }
+    res.extend(nums.iter().map(|n| format!("| {n}.{n}     | {n}      |")));
     res.push("+---------+--------+".to_string());
     res
 }
@@ -2303,8 +2296,7 @@ fn struct_stats_surfaced_in_scan_file(
 
     let mut scan_files = vec![];
     for res in scan.scan_metadata(engine.as_ref())? {
-        let scan_metadata = res?;
-        scan_files = scan_metadata.visit_scan_files(scan_files, scan_metadata_callback)?;
+        scan_files = res?.visit_scan_files(scan_files, scan_metadata_callback)?;
     }
 
     assert_eq!(scan_files.len(), 5, "expected 5 files in checkpoint");
@@ -2349,8 +2341,7 @@ fn struct_stats_only_no_op_on_json_only_table(
 
     let mut scan_files = vec![];
     for res in scan.scan_metadata(engine.as_ref())? {
-        let scan_metadata = res?;
-        scan_files = scan_metadata.visit_scan_files(scan_files, scan_metadata_callback)?;
+        scan_files = res?.visit_scan_files(scan_files, scan_metadata_callback)?;
     }
 
     assert!(!scan_files.is_empty());
@@ -2393,8 +2384,7 @@ fn struct_stats_only_preserves_data_skipping(
 
     let mut scan_files = vec![];
     for res in scan.scan_metadata(engine.as_ref())? {
-        let scan_metadata = res?;
-        scan_files = scan_metadata.visit_scan_files(scan_files, scan_metadata_callback)?;
+        scan_files = res?.visit_scan_files(scan_files, scan_metadata_callback)?;
     }
 
     assert_eq!(
@@ -2795,19 +2785,18 @@ async fn read_table_with_void_in_nested_struct() -> Result<(), Box<dyn std::erro
     let info_field = logical_schema
         .field("info")
         .expect("info should exist in scan");
-    if let DataType::Struct(inner) = info_field.data_type() {
-        assert!(
-            inner.field("v").is_some(),
-            "void field 'v' should be preserved"
-        );
-        assert!(
-            inner.field("name").is_some(),
-            "non-void field 'name' should remain"
-        );
-        assert_eq!(inner.fields().count(), 2);
-    } else {
+    let DataType::Struct(inner) = info_field.data_type() else {
         panic!("info should be a struct type");
-    }
+    };
+    assert!(
+        inner.field("v").is_some(),
+        "void field 'v' should be preserved"
+    );
+    assert!(
+        inner.field("name").is_some(),
+        "non-void field 'name' should remain"
+    );
+    assert_eq!(inner.fields().count(), 2);
 
     // Execute the scan and verify void field appears as null in the struct
     let batches = read_scan(&scan, engine)?;
@@ -2815,11 +2804,7 @@ async fn read_table_with_void_in_nested_struct() -> Result<(), Box<dyn std::erro
     assert_eq!(batches[0].num_rows(), 2);
 
     // The info struct should have 2 fields: name (string) and v (null)
-    let info_col = batches[0].column_by_name("info").expect("info column");
-    let info_struct = info_col
-        .as_any()
-        .downcast_ref::<delta_kernel::arrow::array::StructArray>()
-        .expect("info should be struct");
+    let info_struct = test_utils::get_column!(batches[0], "info", StructArray);
     assert_eq!(info_struct.num_columns(), 2);
     assert_eq!(info_struct.column_by_name("name").unwrap().len(), 2);
     let v_col = info_struct
@@ -3047,11 +3032,7 @@ async fn read_all_void_struct() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].num_rows(), 3);
 
-    let s_col = batches[0].column_by_name("s").expect("s column");
-    let s_struct = s_col
-        .as_any()
-        .downcast_ref::<delta_kernel::arrow::array::StructArray>()
-        .expect("s should be struct");
+    let s_struct = test_utils::get_column!(batches[0], "s", StructArray);
     assert_eq!(s_struct.num_columns(), 2);
 
     let x_col = s_struct.column_by_name("x").expect("x field");

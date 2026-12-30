@@ -241,11 +241,10 @@ mod tests {
                 .expect("first AddFile should be accepted");
         }
 
-        assert_result_error_with_message(
+        let result =
             StagedDataValidator::for_add_files(std::iter::empty(), Some(&mut uniqueness_validator))
-                .validate_batches(&adds),
-            "multiple AddFile actions",
-        );
+                .validate_batches(&adds);
+        assert_result_error_with_message(result, "multiple AddFile actions");
     }
 
     #[rstest]

@@ -149,20 +149,16 @@ pub trait SchemaTransform<'a> {
         // Match serde_stacker's defaults: keep 64 KiB in reserve and use 2 MiB stack segments.
         stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || match data_type {
             DataType::Primitive(ptype) => {
-                let child = self.transform_primitive(ptype);
-                map_owned_or_else(data_type, child, DataType::from)
+                map_owned_or_else(data_type, self.transform_primitive(ptype), DataType::from)
             }
             DataType::Array(atype) => {
-                let child = self.transform_array(atype);
-                map_owned_or_else(data_type, child, DataType::from)
+                map_owned_or_else(data_type, self.transform_array(atype), DataType::from)
             }
             DataType::Struct(stype) => {
-                let child = self.transform_struct(stype);
-                map_owned_or_else(data_type, child, DataType::from)
+                map_owned_or_else(data_type, self.transform_struct(stype), DataType::from)
             }
             DataType::Map(mtype) => {
-                let child = self.transform_map(mtype);
-                map_owned_or_else(data_type, child, DataType::from)
+                map_owned_or_else(data_type, self.transform_map(mtype), DataType::from)
             }
             DataType::Variant(stype) => {
                 let child = self.transform_variant(stype);

@@ -37,10 +37,8 @@ impl RowVisitor for CollectNVisitor {
         NT.as_ref()
     }
     fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
-        for i in 0..row_count {
-            self.values.push(getters[0].get_int(i, "n")?);
-        }
-        Ok(())
+        let rows = (0..row_count).map(|i| getters[0].get_int(i, "n"));
+        itertools::process_results(rows, |values| self.values.extend(values))
     }
 }
 
@@ -51,11 +49,8 @@ fn element_fields(nullable: bool) -> Fields {
 }
 
 fn item_field(nullable: bool) -> Arc<ArrowField> {
-    Arc::new(ArrowField::new(
-        "item",
-        ArrowDataType::Struct(element_fields(nullable)),
-        nullable,
-    ))
+    let element_type = ArrowDataType::Struct(element_fields(nullable));
+    Arc::new(ArrowField::new("item", element_type, nullable))
 }
 
 /// The `struct<n: int>` elements for `values`, where a `None` is a null element struct.
@@ -87,12 +82,8 @@ pub(crate) fn struct_list_fixture_opt(rows: &[Option<Vec<Option<i32>>>]) -> List
         .iter()
         .any(Option::is_none)
         .then(|| NullBuffer::from_iter(rows.iter().map(Option::is_some)));
-    GenericListArray::new(
-        item_field(nullable),
-        offsets,
-        Arc::new(elements_of(&flat)),
-        row_nulls,
-    )
+    let field = item_field(nullable);
+    GenericListArray::new(field, offsets, Arc::new(elements_of(&flat)), row_nulls)
 }
 
 /// Build an `array<struct<n: int>>` in the requested list encoding.

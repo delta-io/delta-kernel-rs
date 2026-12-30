@@ -1,0 +1,28 @@
+id: collect-binding
+valid:
+  - |
+    let records = values.iter() // keep
+        .collect::<Vec<_>>();
+  - 'let tiny = values.collect::<Vec<_>>();'
+  - |
+    let metas = store.list(prefix)
+        .collect::<Vec<_>>().await;
+  - |
+    let rows = scan.read()?
+        .collect::<Result<Vec<_>>>()?.into_iter();
+invalid:
+  - |
+    let grouped = rows.map(|x| x.collect::<Result<Vec<_>>>().unwrap())
+        .collect::<Vec<_>>();
+  - |
+    let defaults = records.map(transform_record_value)
+        .collect::<Vec<_>>();
+  - |
+    let stored: Vec<_> = executor.storage.list_from(&base, None)?
+        .collect::<KernelResult<Vec<_>>>()?;
+  - |
+    let values = records.map(parse)
+        .collect::<Result<Vec<_>>>()?;
+  - |
+    let values = records.map(parse)
+        .collect::<Result<Vec<_>, _>>()?;

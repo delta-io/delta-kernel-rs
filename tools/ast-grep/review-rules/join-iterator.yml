@@ -1,0 +1,13 @@
+id: join-iterator
+language: Rust
+severity: hint
+message: Use Itertools::join for an iterator of strings.
+note: Requires Itertools in scope, a mutable or temporary iterator and equivalent Display output.
+rule:
+  any:
+    - pattern: {context: '$ITER.collect::<Vec<_>>().join($SEP)', strictness: cst}
+    - pattern: {context: '$ITER.collect::<Vec<String>>().join($SEP)', strictness: cst}
+    - pattern: {context: '$ITER.collect_vec().join($SEP)', strictness: cst}
+constraints:
+  SEP: {kind: string_literal}
+fix: '$ITER.join($SEP)'

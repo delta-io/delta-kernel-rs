@@ -146,19 +146,11 @@ mod tests {
     #[test]
     fn test_add_hdfs_scheme() {
         let scheme = "hdfs";
-        if let Ok(handlers) = URL_REGISTRY.read() {
-            assert!(handlers.get(scheme).is_none());
-        } else {
-            panic!("Failed to read the RwLock for the registry");
-        }
+        assert!(!URL_REGISTRY.read().unwrap().contains_key(scheme));
         insert_url_handler(scheme, Arc::new(parse_url_opts_hdfs_native))
             .expect("Failed to add new URL scheme handler");
 
-        if let Ok(handlers) = URL_REGISTRY.read() {
-            assert!(handlers.get(scheme).is_some());
-        } else {
-            panic!("Failed to read the RwLock for the registry");
-        }
+        assert!(URL_REGISTRY.read().unwrap().contains_key(scheme));
 
         let url: Url = Url::parse("hdfs://example").expect("Failed to parse URL");
         let options: HashMap<String, String> = HashMap::default();

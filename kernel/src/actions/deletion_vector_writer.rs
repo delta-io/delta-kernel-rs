@@ -141,9 +141,8 @@ impl KernelDeletionVector {
         I: IntoIterator<Item = T>,
         T: Borrow<u64>,
     {
-        for index in iter {
-            self.dv.insert(*index.borrow());
-        }
+        self.dv
+            .extend(iter.into_iter().map(|index| *index.borrow()));
     }
 
     /// Get the number of deleted rows in this deletion vector.
@@ -762,8 +761,7 @@ mod tests {
             let mut dv = KernelDeletionVector::new();
             dv.add_deleted_row_indexes(indexes);
 
-            let write_result = writer.write_deletion_vector(dv).unwrap();
-            descriptors.push(write_result);
+            descriptors.push(writer.write_deletion_vector(dv).unwrap());
         }
 
         writer.finalize().unwrap();

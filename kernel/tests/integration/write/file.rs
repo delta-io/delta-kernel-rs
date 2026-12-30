@@ -15,9 +15,7 @@ use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::{FileGroup, file_groups};
-use delta_kernel::expressions::{
-    ColumnName, Predicate as Pred, Scalar, column_expr, column_name, expr,
-};
+use delta_kernel::expressions::{ColumnName, Predicate as Pred, Scalar, col, column_name, expr};
 use delta_kernel::object_store::DynObjectStore;
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::schema::{
@@ -145,10 +143,8 @@ fn file_column(
                 Arc::new(files),
                 None,
             );
-            (
-                ArrayType::new(DataType::file_type(), true).into(),
-                Arc::new(array),
-            )
+            let array_type = ArrayType::new(DataType::file_type(), true).into();
+            (array_type, Arc::new(array))
         }
         _ => unreachable!("unknown layout {layout}"),
     }
@@ -833,7 +829,7 @@ async fn test_predicate_on_file_sub_field_skips_files_in_other_scans(
 #[case::inline_not_null(Pred::from_expr(expr!(is_not_null(col("c.inline")))), 1)]
 // `inline` has no min/max statistics, so a comparison skips only the file whose `inline` values
 // are all null.
-#[case::inline_eq(Pred::eq(column_expr!("c.inline"), Scalar::Binary(b"missing".to_vec())), 1)]
+#[case::inline_eq(Pred::eq(col!("c.inline"), Scalar::Binary(b"missing".to_vec())), 1)]
 // Both files have only null checksums, but `checksum` predicates are not used to skip.
 #[case::checksum_not_null(Pred::from_expr(expr!(is_not_null(col("c.checksum")))), 2)]
 #[case::checksum_eq(Pred::from_expr(expr!(col("c.checksum") == "MD5:x")), 2)]

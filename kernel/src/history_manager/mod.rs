@@ -271,11 +271,8 @@ fn linear_search_file_mod_timestamps(
             Bound::GreatestLower => commits[0].location.last_modified,
             Bound::LeastUpper => prev_monotonic_ts,
         };
-        LogHistoryError::out_of_range(
-            timestamp,
-            bound,
-            NearestTimestamp::from_boundary(bound, nearest_ts),
-        )
+        let nearest = NearestTimestamp::from_boundary(bound, nearest_ts);
+        LogHistoryError::out_of_range(timestamp, bound, nearest)
     })
 }
 
@@ -1080,8 +1077,7 @@ mod tests {
     ) -> (LocalMockTable, SyncEngine, Arc<Snapshot>, LogSegment) {
         let table = mock_table_with_timestamps(timestamps, ict_enablement).await;
         let engine = SyncEngine::new();
-        let path = Url::from_directory_path(table.table_root()).unwrap();
-        let snapshot = Snapshot::builder_for(path)
+        let snapshot = Snapshot::builder_for(Url::from_directory_path(table.table_root()).unwrap())
             .fold_with(at_version, SnapshotBuilder::at_version)
             .build(&engine)
             .unwrap();

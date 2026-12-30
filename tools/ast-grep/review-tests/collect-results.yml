@@ -1,0 +1,11 @@
+id: collect-results
+valid:
+  - 'for x in iter { out.push(x?); }'
+  - 'let mut other = Vec::new(); for x in iter { out.push(x?); }'
+  - 'let mut out = Vec::new(); for x in iter { /* keep */ out.push(x?); }'
+  - '#[cfg(test)] let mut out = Vec::new(); for x in iter { out.push(x?); }'
+invalid:
+  - 'let mut out = Vec::new(); for x in iter { out.push(x?); }'
+  - 'let mut out: Vec<T> = Vec::new(); for x in iter { out.push(x?); }'
+  - 'let mut out = Vec::new(); for x in vec![Ok(1)] { out.push(x?); }'
+  - 'let mut out = Vec::new(); for x in [Ok(1), Ok(2)] { out.push(x?); }'

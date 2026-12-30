@@ -145,14 +145,10 @@ pub(super) fn checkpoint_stats_schema(
             .into_iter()
             .map(|identifier| StructField::nullable(identifier, bounds.clone())),
     )?;
-    Ok((
-        Arc::new(
-            SchemaStructPatchBuilder::new()
-                .append(StructField::nullable(COLLATION_STATS, collations))
-                .build(&binary_stats)?,
-        ),
-        buffered,
-    ))
+    let schema = SchemaStructPatchBuilder::new()
+        .append(StructField::nullable(COLLATION_STATS, collations))
+        .build(&binary_stats)?;
+    Ok((Arc::new(schema), buffered))
 }
 
 #[derive(Default)]
@@ -235,7 +231,7 @@ mod tests {
     use crate::scan::StatsOptions;
     use crate::schema::{ColumnMetadataKey, MetadataValue, schema, schema_ref};
     use crate::snapshot::SnapshotRef;
-    use crate::{Engine, EngineData, Result, version_as_i64};
+    use crate::{Engine, EngineData, KernelResultIterator, Result, version_as_i64};
 
     #[rstest]
     #[case::missing(None, vec![])]
@@ -884,7 +880,7 @@ mod tests {
     }
 
     fn json_rows(
-        batches: impl Iterator<Item = KernelResult<FilteredEngineData>> + Send,
+        batches: impl KernelResultIterator<FilteredEngineData>,
     ) -> KernelResult<Vec<Value>> {
         let bytes = to_json_bytes(batches)?;
         serde_json::Deserializer::from_slice(&bytes)

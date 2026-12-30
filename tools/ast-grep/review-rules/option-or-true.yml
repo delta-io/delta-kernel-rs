@@ -1,0 +1,14 @@
+id: option-or-true
+language: Rust
+severity: hint
+message: Use is_none_or for an owned or Copy Option with a boolean method call.
+rule:
+  any:
+    - pattern: 'match $OPT { Some($ITEM) => $BODY, None => true, }'
+    - pattern: 'match $OPT { Some($ITEM) => $BODY, None => true }'
+  not: {regex: '//|/\*|\?|\b(await|return|break|continue)\b'}
+constraints:
+  OPT: {any: [{kind: identifier}, {kind: field_expression}]}
+  ITEM: {kind: identifier}
+  BODY: {kind: call_expression, regex: '^\w+\.'}
+fix: '$OPT.is_none_or(|$ITEM| $BODY)'

@@ -11,7 +11,7 @@ use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::engine_data::FilteredEngineData;
 use delta_kernel::schema::{DataType, SchemaRef, StructField};
-use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
+use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::{Snapshot, Version};
 use rstest::rstest;
 use tempfile::{TempDir, tempdir};
@@ -75,10 +75,7 @@ async fn write_data_to_table<M: TransactionTestHelper>(
     add_files_to_transaction(helper, &state, &mut txn, engine, schema, values).await?;
 
     let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
-    match result {
-        CommitResult::Committed(committed) => Ok(committed.commit_version()),
-        _ => panic!("Transaction should be committed"),
-    }
+    Ok(result.unwrap_committed().commit_version())
 }
 
 // Helper function to add files to an existing transaction
@@ -163,12 +160,7 @@ async fn test_cdf_write_all_removes_succeeds(
 
     // This should succeed - remove-only transactions are allowed with CDF
     let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
-    match result {
-        CommitResult::Committed(committed) => {
-            assert_eq!(committed.commit_version(), 2);
-        }
-        _ => panic!("Transaction should be committed"),
-    }
+    assert_eq!(result.unwrap_committed().commit_version(), 2);
 
     Ok(())
 }
@@ -219,12 +211,7 @@ async fn test_cdf_write_mixed_no_data_change_succeeds(
 
     // This should succeed - mixed operations are allowed when dataChange=false
     let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
-    match result {
-        CommitResult::Committed(committed) => {
-            assert_eq!(committed.commit_version(), 2);
-        }
-        _ => panic!("Transaction should be committed"),
-    }
+    assert_eq!(result.unwrap_committed().commit_version(), 2);
 
     Ok(())
 }
@@ -407,20 +394,19 @@ async fn test_file_rewrite_validates_explicit_data_change(
 
                 let batch = StructArray::from(batch);
                 let paths: &StringArray = resolve_struct_field(&batch, &["path".into()]);
-                if let Some(row) = paths
+                let Some(row) = paths
                     .iter()
                     .position(|path| path == Some("existing.parquet"))
-                {
-                    let dv_paths: &StringArray = resolve_struct_field(
-                        &batch,
-                        &["deletionVector".into(), "pathOrInlineDv".into()],
-                    );
-                    let cardinalities: &Int64Array = resolve_struct_field(
-                        &batch,
-                        &["deletionVector".into(), "cardinality".into()],
-                    );
-                    existing_dv = Some((dv_paths.value(row).to_string(), cardinalities.value(row)));
-                }
+                else {
+                    continue;
+                };
+                let dv_paths: &StringArray = resolve_struct_field(
+                    &batch,
+                    &["deletionVector".into(), "pathOrInlineDv".into()],
+                );
+                let cardinalities: &Int64Array =
+                    resolve_struct_field(&batch, &["deletionVector".into(), "cardinality".into()]);
+                existing_dv = Some((dv_paths.value(row).to_string(), cardinalities.value(row)));
             }
             assert_eq!(active_files, if use_dv { 2 } else { 1 });
             assert_eq!(

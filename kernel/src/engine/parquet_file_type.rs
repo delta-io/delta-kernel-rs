@@ -191,11 +191,10 @@ mod supported {
     }
 
     fn group_fields(field: &TypePtr) -> KernelResult<&[TypePtr]> {
-        if field.is_group() {
-            Ok(field.get_fields())
-        } else {
-            Err(unexpected_layout(field))
+        if !field.is_group() {
+            return Err(unexpected_layout(field));
         }
+        Ok(field.get_fields())
     }
 
     fn rebuild_group(

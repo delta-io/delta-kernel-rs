@@ -306,10 +306,8 @@ fn rejects_invalid_num_records_when_assigning_row_ids(#[case] stats: Stats) -> R
     )?)?;
 
     // WHEN/THEN: Pre-commit validation rejects the invalid row count before action preparation.
-    assert_result_error_with_message(
-        txn.validate_file_actions(&executor, &stats_schema, None),
-        "numRecords",
-    );
+    let result = txn.validate_file_actions(&executor, &stats_schema, None);
+    assert_result_error_with_message(result, "numRecords");
     Ok(())
 }
 
@@ -399,11 +397,8 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
             txn.stage_file_additions_ref(executor.execute_and_retain("empty_adds", empty_adds)?)?;
         }
     }
-    let schema = scan_row_schema_with_parsed_columns(
-        true,
-        with_parsed_stats.then(|| schema_ref! { nullable NUM_RECORDS: LONG }),
-        None,
-    )?;
+    let stats = with_parsed_stats.then(|| schema_ref! { nullable NUM_RECORDS: LONG });
+    let schema = scan_row_schema_with_parsed_columns(true, stats, None)?;
     let mut remove = json!({
         "path": "old",
         "size": 10,
@@ -572,13 +567,11 @@ fn commits_deletion_vector_replacement(
         .scan_builder()
         .with_stats(StatsOptions::all_struct())
         .build()?;
-    let mut inputs = Vec::new();
-    for batch in scan.scan_metadata(&engine)? {
-        inputs.push(PlanBuilder::relation_source(retain_scan_files(
-            &executor, batch?,
-        )?));
-    }
-    let mut files = PlanBuilder::union_all(inputs)?;
+    let inputs = scan.scan_metadata(&engine)?.map(|batch| {
+        let retained = retain_scan_files(&executor, batch?)?;
+        Ok(PlanBuilder::relation_source(retained))
+    });
+    let mut files = PlanBuilder::union_all(inputs.collect::<Result<Vec<_>>>()?)?;
     if extended_stats {
         files = files.project_patch(|p| {
             p.drop("stats")
@@ -1010,10 +1003,8 @@ fn invalid_deletion_vector_transaction_leaves_log_unchanged(
     // WHEN: commit validates both sides of the update together with the staged actions.
     txn.stage_deletion_vector_updates_ref(descriptors, scan)?;
     // THEN: validation identifies the failure before a log version is published.
-    assert_result_error_with_message(
-        txn.commit_declarative(&engine, &FileSystemCommitter),
-        expected,
-    );
+    let result = txn.commit_declarative(&engine, &FileSystemCommitter);
+    assert_result_error_with_message(result, expected);
     assert_eq!(
         crate::Snapshot::builder_for(url).build(&engine)?.version(),
         version

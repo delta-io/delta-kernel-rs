@@ -136,14 +136,10 @@ fn load_specs_from_table(
         .into());
     }
 
-    let spec_files = find_spec_files(&specs_dir)?;
-
-    let mut workloads = Vec::new();
-    for spec_file in spec_files {
-        workloads.push(load_single_spec(&spec_file, table_info.clone())?);
-    }
-
-    Ok(workloads)
+    find_spec_files(&specs_dir)?
+        .iter()
+        .map(|file| load_single_spec(file, table_info.clone()))
+        .collect()
 }
 
 /// Returns all JSON files in `specs_dir`, where each file is a benchmark spec for the table
@@ -211,10 +207,8 @@ mod tests {
         let workload_keys: HashSet<_> = workloads
             .iter()
             .map(|workload| {
-                (
-                    workload.table_info.registry_table_key().unwrap(),
-                    workload.case_name.as_str(),
-                )
+                let table_key = workload.table_info.registry_table_key().unwrap();
+                (table_key, workload.case_name.as_str())
             })
             .collect();
         for (table, case) in registry.keys() {

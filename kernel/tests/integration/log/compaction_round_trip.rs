@@ -23,8 +23,9 @@ use delta_kernel::snapshot::IncrementalReplay;
 use delta_kernel::table_changes::TableChanges;
 use delta_kernel::table_features::TableFeature;
 use delta_kernel::transaction::UpdateTableOperation;
-use delta_kernel::{Engine, KernelResult, Snapshot};
+use delta_kernel::{Engine, Snapshot};
 use futures::TryStreamExt;
+use itertools::Itertools;
 use rstest::rstest;
 use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
@@ -747,9 +748,7 @@ async fn commit_consumers_preserve_history_with_compaction(
     )? {
         let commit = commit?;
         versions.push(commit.version());
-        let batches = commit
-            .get_actions(engine.as_ref())?
-            .collect::<KernelResult<Vec<_>>>()?;
+        let batches: Vec<_> = commit.get_actions(engine.as_ref())?.try_collect()?;
         assert!(
             batches
                 .into_iter()
@@ -1042,11 +1041,10 @@ fn test_engine_with_plan(
 
 #[cfg(feature = "declarative-plans")]
 fn plan_uses_compaction(plan: &Plan) -> bool {
-    plan.nodes.iter().any(|node| match &node.op {
-        Operator::ScanJson(scan) => scan
+    plan.nodes.iter().any(|node| {
+        matches!(&node.op, Operator::ScanJson(scan) if scan
             .files
             .iter()
-            .any(|file| file.meta.location.path().ends_with(".compacted.json")),
-        _ => false,
+            .any(|file| file.meta.location.path().ends_with(".compacted.json")))
     })
 }

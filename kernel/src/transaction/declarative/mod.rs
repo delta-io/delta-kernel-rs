@@ -334,7 +334,7 @@ impl<S> Transaction<S, Declarative> {
         {
             checks.push(Box::new(precommit::RemoveRowTrackingCheck));
         }
-        checks.push(Box::new(PartitionValuesCheck::new(
+        checks.push(Box::new(PartitionValuesCheck::try_new(
             self.effective_table_config.physical_partition_columns(),
         )?));
         checks.push(Box::new(DeletionVectorFieldsCheck));
@@ -384,14 +384,13 @@ impl<S> Transaction<S, Declarative> {
             .iter()
             .flatten()
             .map(|column| {
-                Ok((
-                    column.clone(),
-                    physical_schema.field_at(column)?.data_type().clone(),
-                ))
+                let name = column.clone();
+                let data_type = physical_schema.field_at(column)?.data_type().clone();
+                Ok((name, data_type))
             })
             .collect::<KernelResult<Vec<_>>>()?;
         if !columns.is_empty() {
-            checks.push(Box::new(ClusteringStatsCheck::new(columns)?));
+            checks.push(Box::new(ClusteringStatsCheck::try_new(columns)?));
         }
         Ok(checks)
     }

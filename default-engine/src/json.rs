@@ -186,11 +186,8 @@ impl<E: TaskExecutor> JsonHandler for DefaultJsonHandler<E> {
             self.batch_size.get(),
             self.buffer_size.get(),
         );
-        super::stream_future_to_cancellable_iter(
-            self.task_executor.clone(),
-            future,
-            cancellation_token,
-        )
+        let task_executor = self.task_executor.clone();
+        super::stream_future_to_cancellable_iter(task_executor, future, cancellation_token)
     }
 
     // note: for now we just buffer all the data and write it out all at once
@@ -701,8 +698,7 @@ mod tests {
     fn make_invalid_named_temp() -> (NamedTempFile, Url) {
         let mut temp_file = NamedTempFile::new().expect("Failed to create temp file");
         write!(temp_file, r#"this is not valid json"#).expect("Failed to write to temp file");
-        let path = temp_file.path();
-        let file_url = Url::from_file_path(path).expect("Failed to create file URL");
+        let file_url = Url::from_file_path(temp_file.path()).expect("Failed to create file URL");
 
         info!("Created temporary malformed file at: {file_url}");
         (temp_file, file_url)
@@ -925,13 +921,11 @@ mod tests {
             let json = read_json_file(&store, &object_path).await?;
             assert_eq!(json, vec![json!({"dog": "seb"}), json!({"dog": "tia"})]);
         } else {
-            // Verify the second write fails with FileAlreadyExists error
-            match result {
-                Err(KernelError::FileAlreadyExists(err_path)) => {
-                    assert_eq!(err_path, object_path.to_string());
-                }
-                _ => panic!("Expected FileAlreadyExists error, got: {result:?}"),
-            }
+            let error = result.unwrap_err();
+            let KernelError::FileAlreadyExists(err_path) = error.without_backtrace() else {
+                panic!("Expected FileAlreadyExists error, got: {error:?}");
+            };
+            assert_eq!(err_path, &object_path.to_string());
         }
 
         Ok(())
@@ -970,10 +964,8 @@ mod tests {
 
     #[test]
     fn json_handler_file_path_contract() {
-        let handler = DefaultJsonHandler::new(
-            Arc::new(LocalFileSystem::new()),
-            Arc::new(TokioBackgroundExecutor::new()),
-        );
+        let store = Arc::new(LocalFileSystem::new());
+        let handler = DefaultJsonHandler::new(store, Arc::new(TokioBackgroundExecutor::new()));
         test_json_handler_file_path_contract(&handler);
     }
 }

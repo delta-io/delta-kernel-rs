@@ -490,14 +490,12 @@ mod tests {
         let root = Url::parse("s3://mytable/").unwrap();
         let deduplicator = create_deduplicator_with_root(&mut seen, true, Some(root));
         let add = file_action_with_dv("add.path", "z", "ABC");
-        assert_result_error_with_message(
-            deduplicator.extract_file_action(
-                0,
-                &create_getters_with_mocks(Some(&add), None),
-                false,
-            ),
-            "unsupported deletion vector storage type: z",
+        let result = deduplicator.extract_file_action(
+            0,
+            &create_getters_with_mocks(Some(&add), None),
+            false,
         );
+        assert_result_error_with_message(result, "unsupported deletion vector storage type: z");
     }
 
     #[rstest]

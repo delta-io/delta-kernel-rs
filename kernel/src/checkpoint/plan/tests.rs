@@ -52,8 +52,7 @@ async fn checkpoint_plan_prefers_source_json_for_structured_stats(
     file["add"]["stats"] = source_json
         .as_ref()
         .filter(|stats| !stats.is_null())
-        .map(|stats| json!(stats.to_string()))
-        .unwrap_or(Value::Null);
+        .map_or(Value::Null, |stats| json!(stats.to_string()));
     file["add"]["stats_parsed"] = native.clone();
     let file_schema = schema_ref! {
         nullable "add": {

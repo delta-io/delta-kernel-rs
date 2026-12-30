@@ -387,13 +387,7 @@ async fn alter_requires_existing_feature_without_upgrade(
         assert_eq!(reloaded.table_configuration().protocol(), &protocol);
         assert_eq!(reloaded.schema().field("name"), Some(&collated_field));
     } else {
-        assert!(
-            result
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("requires the 'collations'")
-        );
+        assert_result_error_with_message(result, "requires the 'collations'");
         assert_eq!(
             Snapshot::builder_for(&path)
                 .build(engine.as_ref())?
@@ -907,10 +901,9 @@ async fn checkpoint_repeatedly_preserves_multiple_identifiers_and_sparse_bounds(
 }
 
 fn remove_null_padding(value: &mut Value) {
-    if let Value::Object(fields) = value {
-        fields.retain(|_, value| {
-            remove_null_padding(value);
-            !value.is_null() && value.as_object().is_none_or(|fields| !fields.is_empty())
-        });
-    }
+    let Value::Object(fields) = value else { return };
+    fields.retain(|_, value| {
+        remove_null_padding(value);
+        !value.is_null() && value.as_object().is_none_or(|fields| !fields.is_empty())
+    });
 }

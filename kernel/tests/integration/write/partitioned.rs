@@ -23,6 +23,7 @@ use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
+use itertools::Itertools;
 use rstest::rstest;
 use test_utils::rstest_reuse::apply;
 use test_utils::{
@@ -250,10 +251,8 @@ async fn write_partitioned_interval_roundtrip<M: TransactionTestHelper>(
         false,
     )?;
     let data_schema = schema! { nullable "value": INTEGER };
-    let batch = RecordBatch::try_new(
-        Arc::new((&data_schema).try_into_arrow()?),
-        vec![Arc::new(Int32Array::from(vec![7]))],
-    )?;
+    let arrow_schema = Arc::new((&data_schema).try_into_arrow()?);
+    let batch = RecordBatch::try_new(arrow_schema, vec![Arc::new(Int32Array::from(vec![7]))])?;
     let snapshot = write_batch_to_table(
         helper,
         &snapshot,
@@ -316,10 +315,8 @@ async fn test_write_rejects_qualifier_mismatch(
         false,
     )?;
     let data_schema = schema! { nullable "value": INTEGER };
-    let batch = RecordBatch::try_new(
-        Arc::new((&data_schema).try_into_arrow()?),
-        vec![Arc::new(Int32Array::from(vec![7]))],
-    )?;
+    let arrow_schema = Arc::new((&data_schema).try_into_arrow()?);
+    let batch = RecordBatch::try_new(arrow_schema, vec![Arc::new(Int32Array::from(vec![7]))])?;
     let error = write_batch_to_table(
         &helper,
         &snapshot,
@@ -464,10 +461,8 @@ async fn materialized_partitioned_interval_roundtrip<M: TransactionTestHelper>(
     )?;
 
     let data_schema = schema! { nullable "value": INTEGER };
-    let batch = RecordBatch::try_new(
-        Arc::new((&data_schema).try_into_arrow()?),
-        vec![Arc::new(Int32Array::from(vec![7]))],
-    )?;
+    let arrow_schema = Arc::new((&data_schema).try_into_arrow()?);
+    let batch = RecordBatch::try_new(arrow_schema, vec![Arc::new(Int32Array::from(vec![7]))])?;
     let snapshot = write_batch_to_table(
         helper,
         &snapshot,
@@ -1147,12 +1142,7 @@ async fn setup_and_write<M: TransactionTestHelper>(
     let snapshot =
         write_batch_to_table(helper, &snapshot, engine.as_ref(), batch, partition_values).await?;
 
-    Ok((
-        tmp_dir,
-        table_path,
-        snapshot,
-        engine as Arc<dyn delta_kernel::Engine>,
-    ))
+    Ok((tmp_dir, table_path, snapshot, engine))
 }
 
 /// Reads the snapshot, runs `assert_fn` on the sorted scan result, then checkpoints,
@@ -1162,13 +1152,11 @@ fn verify_and_checkpoint(
     engine: Arc<dyn delta_kernel::Engine>,
     assert_fn: impl Fn(&RecordBatch),
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let sorted = read_sorted(snapshot, engine.clone())?;
-    assert_fn(&sorted);
+    assert_fn(&read_sorted(snapshot, engine.clone())?);
 
     snapshot.checkpoint(engine.as_ref(), None)?;
     let reloaded = Snapshot::builder_for(snapshot.table_root()).build(engine.as_ref())?;
-    let sorted = read_sorted(&reloaded, engine)?;
-    assert_fn(&sorted);
+    assert_fn(&read_sorted(&reloaded, engine)?);
     Ok(())
 }
 
@@ -1179,11 +1167,7 @@ fn verify_and_checkpoint(
 /// Builds an unescaped Hive-style path prefix like `col1=val/col2=val/`.
 /// Only correct when `value` contains no Hive-special characters.
 fn hive_prefix(cols: &[&str], value: &str) -> String {
-    cols.iter()
-        .map(|c| format!("{c}={value}"))
-        .collect::<Vec<_>>()
-        .join("/")
-        + "/"
+    cols.iter().map(|c| format!("{c}={value}")).join("/") + "/"
 }
 
 /// Reads the commit JSON at the given version and returns all add actions.
@@ -1424,11 +1408,8 @@ async fn test_materialize_partition_columns_e2e(
             p2.iter().all(|v| v == Some(p2_from_delta_log)),
             "materialized p2 should equal declared {p2_from_delta_log} in every row, got {p2:?}"
         );
-        found.push((
-            p1_from_delta_log.to_string(),
-            p2_from_delta_log,
-            file_batch.num_rows(),
-        ));
+        let p1 = p1_from_delta_log.to_string();
+        found.push((p1, p2_from_delta_log, file_batch.num_rows()));
     }
     found.sort();
     assert_eq!(
@@ -1469,10 +1450,8 @@ async fn test_materialize_all_primitive_partition_types(
 
     // Data schema excludes partition columns.
     let data_schema = schema! { nullable "value": INTEGER };
-    let batch = RecordBatch::try_new(
-        Arc::new((&data_schema).try_into_arrow()?),
-        vec![normal_arrow_columns()[0].clone()],
-    )?;
+    let arrow_schema = Arc::new((&data_schema).try_into_arrow()?);
+    let batch = RecordBatch::try_new(arrow_schema, vec![normal_arrow_columns()[0].clone()])?;
     let snapshot = write_batch_to_table(
         &helper,
         &snapshot,

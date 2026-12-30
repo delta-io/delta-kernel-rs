@@ -111,8 +111,7 @@ impl StorageHandler for SyncStorageHandler {
     fn delete(&self, url: &Url) -> KernelResult<()> {
         let (store, _, path) = resolve_scope(self.store.as_ref(), url)?;
         match futures::executor::block_on(store.delete(&path)) {
-            Ok(()) => Ok(()),
-            Err(crate::object_store::Error::NotFound { .. }) => Ok(()),
+            Ok(()) | Err(crate::object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(e.into()),
         }
     }
@@ -146,13 +145,11 @@ mod tests {
 
         let begin_time = current_time_duration()?;
 
-        let path = tmp_dir.path().join(get_json_filename(1));
-        let mut f = File::create(path)?;
+        let mut f = File::create(tmp_dir.path().join(get_json_filename(1)))?;
         writeln!(f, "null")?;
         f.flush()?;
 
-        let url_path = tmp_dir.path().join(get_json_filename(0));
-        let url = Url::from_file_path(url_path).unwrap();
+        let url = Url::from_file_path(tmp_dir.path().join(get_json_filename(0))).unwrap();
         let files: Vec<_> = storage.list_from(&url, None)?.try_collect()?;
 
         assert!(!files.is_empty());
@@ -174,8 +171,7 @@ mod tests {
             let mut f = File::create(path)?;
             writeln!(f, "null")?;
         }
-        let url_path = tmp_dir.path().join(get_json_filename(1));
-        let url = Url::from_file_path(url_path).unwrap();
+        let url = Url::from_file_path(tmp_dir.path().join(get_json_filename(1))).unwrap();
         let list = storage.list_from(&url, None)?;
         let mut file_count = 0;
         for (i, file) in list.enumerate() {
@@ -191,14 +187,12 @@ mod tests {
         // Listing a directory URL: the URL must end with `/` so list_from recognizes it as a
         // directory rather than as a file whose parent should be listed.
         let url = Url::from_directory_path(tmp_dir.path()).unwrap();
-        let list = storage.list_from(&url, None)?;
-        file_count = list.count();
+        file_count = storage.list_from(&url, None)?.count();
         assert_eq!(file_count, 3);
 
         let url_path = tmp_dir.path().join(format!("{:020}", 1));
         let url = Url::from_file_path(url_path).unwrap();
-        let list = storage.list_from(&url, None)?;
-        file_count = list.count();
+        file_count = storage.list_from(&url, None)?.count();
         assert_eq!(file_count, 2);
         Ok(())
     }
@@ -335,8 +329,7 @@ mod tests {
     // TODO(#2872): add a double-delete test to exercise idempotency on the in-memory store.
     #[tokio::test]
     async fn delete_store_removes_file() {
-        let store = std::sync::Arc::new(InMemory::new());
-        let storage = SyncStorageHandler::new(Some(store));
+        let storage = SyncStorageHandler::new(Some(std::sync::Arc::new(InMemory::new())));
         let url = Url::parse("memory:///file.json").unwrap();
 
         storage
@@ -352,8 +345,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_missing_is_ok() {
-        let store = std::sync::Arc::new(InMemory::new());
-        let storage = SyncStorageHandler::new(Some(store));
+        let storage = SyncStorageHandler::new(Some(std::sync::Arc::new(InMemory::new())));
         let url = Url::parse("memory:///missing.json").unwrap();
 
         assert!(matches!(

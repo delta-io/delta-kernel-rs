@@ -102,14 +102,13 @@ impl SchemaValidator {
     }
 
     fn into_result(self) -> KernelResult<()> {
-        if self.errors.is_empty() {
-            Ok(())
-        } else {
-            Err(KernelError::generic(format!(
+        if !self.errors.is_empty() {
+            return Err(KernelError::generic(format!(
                 "Schema validation failed:\n- {}",
                 self.errors.join("\n- ")
-            )))
+            )));
         }
+        Ok(())
     }
 }
 

@@ -104,9 +104,8 @@ async fn test_checkpoint_stats_config_with_real_data(
     #[values(true, false)] struct2: bool,
 ) -> delta_kernel::Result<()> {
     let (store, table_root) = new_in_memory_store();
-    let executor = Arc::new(TokioMultiThreadExecutor::new(
-        tokio::runtime::Handle::current(),
-    ));
+    let handle = tokio::runtime::Handle::current();
+    let executor = Arc::new(TokioMultiThreadExecutor::new(handle));
     let engine = Arc::new(
         DefaultEngineBuilder::new(store.clone())
             .with_task_executor(executor)
@@ -230,9 +229,8 @@ async fn test_checkpoint_partitioned_with_real_data(
     #[values(true, false)] struct2: bool,
 ) -> delta_kernel::Result<()> {
     let (store, table_root) = new_in_memory_store();
-    let executor = Arc::new(TokioMultiThreadExecutor::new(
-        tokio::runtime::Handle::current(),
-    ));
+    let handle = tokio::runtime::Handle::current();
+    let executor = Arc::new(TokioMultiThreadExecutor::new(handle));
     let engine = Arc::new(
         DefaultEngineBuilder::new(store.clone())
             .with_task_executor(executor)
@@ -441,9 +439,8 @@ async fn test_checkpoint_partition_values_parsed_with_column_mapping(
     helper: impl TransactionTestHelper,
 ) -> delta_kernel::Result<()> {
     let (store, table_root) = new_in_memory_store();
-    let executor = Arc::new(TokioMultiThreadExecutor::new(
-        tokio::runtime::Handle::current(),
-    ));
+    let handle = tokio::runtime::Handle::current();
+    let executor = Arc::new(TokioMultiThreadExecutor::new(handle));
     let engine = Arc::new(
         DefaultEngineBuilder::new(store.clone())
             .with_task_executor(executor)
@@ -569,9 +566,8 @@ async fn test_scan_schema_evolved_table_with_checkpoint_predicate_on_new_column(
     helper: impl TransactionTestHelper,
 ) -> delta_kernel::Result<()> {
     let (store, table_root) = new_in_memory_store();
-    let executor = Arc::new(TokioMultiThreadExecutor::new(
-        tokio::runtime::Handle::current(),
-    ));
+    let handle = tokio::runtime::Handle::current();
+    let executor = Arc::new(TokioMultiThreadExecutor::new(handle));
     let engine = Arc::new(
         DefaultEngineBuilder::new(store.clone())
             .with_task_executor(executor)

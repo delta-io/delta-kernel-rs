@@ -28,6 +28,7 @@ use delta_kernel::{
     Engine, EngineData, FileDataReadResultIterator, FileMeta, FileSize, FileStats, KernelError,
     KernelResult, KernelResultIterator, ParquetFooter, ParquetHandler, PredicateRef, Version,
 };
+use itertools::Itertools;
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::executor::TaskExecutor;
 use test_utils::delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
@@ -49,8 +50,7 @@ async fn test_get_file_stats_from_crc() -> delta_kernel::Result<()> {
     let path = std::fs::canonicalize(PathBuf::from("./tests/data/crc-full/")).unwrap();
     let table_root = url::Url::from_directory_path(path).unwrap();
 
-    let store = Arc::new(LocalFileSystem::new());
-    let engine = DefaultEngineBuilder::new(store).build();
+    let engine = DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build();
 
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
     assert_eq!(snapshot.version(), 0);
@@ -149,8 +149,7 @@ async fn test_get_all_files_from_crc() -> delta_kernel::Result<()> {
     let path = std::fs::canonicalize(PathBuf::from("./tests/data/crc-full/")).unwrap();
     let table_root = url::Url::from_directory_path(path).unwrap();
 
-    let store = Arc::new(LocalFileSystem::new());
-    let engine = DefaultEngineBuilder::new(store).build();
+    let engine = DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build();
 
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
     assert_eq!(snapshot.version(), 0);
@@ -248,8 +247,7 @@ fn test_get_all_files_preserved_via_snapshot_hint() -> delta_kernel::Result<()> 
     let path = std::fs::canonicalize(PathBuf::from("./tests/data/crc-full/")).unwrap();
     let table_root = url::Url::from_directory_path(path).unwrap();
 
-    let store = Arc::new(LocalFileSystem::new());
-    let engine = DefaultEngineBuilder::new(store).build();
+    let engine = DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build();
 
     // From-scratch load: the v0 CRC on disk carries allFiles (10 files).
     let snapshot = Snapshot::builder_for(table_root.clone()).build(&engine)?;
@@ -417,8 +415,7 @@ async fn test_crc_returns_resolved_crc_at_snapshot_version() -> delta_kernel::Re
     let path = std::fs::canonicalize(PathBuf::from("./tests/data/crc-full/")).unwrap();
     let table_root = url::Url::from_directory_path(path).unwrap();
 
-    let store = Arc::new(LocalFileSystem::new());
-    let engine = DefaultEngineBuilder::new(store).build();
+    let engine = DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build();
 
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
     assert_eq!(snapshot.version(), 0);
@@ -740,13 +737,12 @@ async fn test_post_commit_crc_metadata_only_custom_op_makes_file_stats_indetermi
 
     let col: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
     let (result, _) = insert_data(&helper, snapshot_v0, &engine, vec![col]).await?;
-    let committed = result.unwrap_committed();
-    let snapshot_v1 = committed.post_commit_snapshot().unwrap();
+    let snapshot_v1 = result.unwrap_post_commit_snapshot();
 
     // ===== WHEN: Commit a custom operation without file actions =====
     let txn = begin_transaction_with(
         &helper,
-        snapshot_v1.clone(),
+        snapshot_v1,
         engine.as_ref(),
         UpdateTableOperation::Custom("ANALYZE STATS".to_string()),
         "test-engine",
@@ -905,11 +901,7 @@ async fn test_write_checksum_preserves_stats_across_metadata_only_commits(
                 }}),
                 serde_json::json!({"txn": {"appId": "metadata_only", "version": version}}),
             ];
-            let commit = actions
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n");
+            let commit = actions.iter().join("\n");
             add_commit(&table_path, &LocalFileSystem::new(), version, commit).await?;
             Snapshot::builder_for(&table_path).build(engine.as_ref())?
         };
@@ -1464,11 +1456,7 @@ async fn test_write_checksum_ignores_excluded_file_actions_and_counts_subsequent
         file_action,
         serde_json::json!({"commitInfo": {"operation": operation}}),
     ];
-    let commit = actions
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let commit = actions.iter().join("\n");
     add_commit(table_url.as_str(), &LocalFileSystem::new(), 2, commit).await?;
 
     let replay = if root == WriteRoot::StaleCrcIncrementalBuild {
@@ -1585,10 +1573,8 @@ async fn test_write_checksum_rejects_file_actions_with_unsafe_operation(
     if let Some(crc) = fresh.crc_at_version() {
         assert!(crc.file_stats_state().is_indeterminate());
     }
-    assert_result_error_with_message(
-        fresh.write_checksum(engine.as_ref()),
-        &format!("unsupported operation {operation:?}"),
-    );
+    let result = fresh.write_checksum(engine.as_ref());
+    assert_result_error_with_message(result, &format!("unsupported operation {operation:?}"));
 
     Ok(())
 }
@@ -1608,8 +1594,7 @@ async fn test_in_memory_crc_chains_across_multiple_commits_then_writes(
     for i in 0..5 {
         let col: ArrayRef = Arc::new(Int32Array::from(vec![i]));
         let (result, _) = insert_data(&helper, snapshot, &engine, vec![col]).await?;
-        let committed = result.unwrap_committed();
-        snapshot = committed.post_commit_snapshot().unwrap().clone();
+        snapshot = result.unwrap_post_commit_snapshot();
         assert!(
             snapshot.crc_at_version().is_some(),
             "in-memory CRC lost at commit {}",
@@ -1650,10 +1635,8 @@ async fn test_incremental_snapshot_preserves_loaded_crc(
     // Insert data at v1 and write its CRC to disk
     let col: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
     let (result, _) = insert_data(&helper, snapshot_v0.clone(), &engine, vec![col]).await?;
-    let committed_v1 = result.unwrap_committed();
-    committed_v1
-        .post_commit_snapshot()
-        .unwrap()
+    result
+        .unwrap_post_commit_snapshot()
         .write_checksum(engine.as_ref())?;
 
     // Load a fresh snapshot at v0 (from disk, not post-commit)
@@ -1768,18 +1751,16 @@ async fn test_write_checksum_with_no_dms_writes_empty_list(
         builder = builder.with_table_properties(properties);
     }
     let txn = helper.build_txn(builder, engine.as_ref())?;
-    let committed = helper
+    let snapshot = helper
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
-        .unwrap_committed();
-
-    let snapshot = committed.post_commit_snapshot().unwrap();
+        .unwrap_post_commit_snapshot();
     assert!(
         snapshot
             .reader()
             .get_all_domain_metadata(engine.as_ref())?
             .is_empty()
     );
-    let crc = write_and_verify_crc(snapshot, &table_path, engine.as_ref());
+    let crc = write_and_verify_crc(&snapshot, &table_path, engine.as_ref());
     // CREATE TABLE without any DM actions produces an authoritative empty map.
     assert_eq!(
         crc.domain_metadata_state,
@@ -1945,10 +1926,9 @@ async fn test_partial_dm_serves_hits_and_falls_through_for_misses(
         true,
         |builder| builder.with_domain_metadata("foo", "bar"),
     )?;
-    let committed = helper
+    let snapshot_v1 = helper
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
-        .unwrap_committed();
-    let snapshot_v1 = committed.post_commit_snapshot().unwrap();
+        .unwrap_post_commit_snapshot();
 
     let crc_v1 = snapshot_v1.crc_at_version().unwrap();
     let map = crc_v1.domain_metadata_state.expect_partial();
@@ -2051,10 +2031,9 @@ async fn test_set_transaction_crc_tracking_and_fast_path(
             .with_transaction_id("my-app", 1),
         engine.as_ref(),
     )?;
-    let committed = helper
+    let snapshot_v1 = helper
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
-        .unwrap_committed();
-    let snapshot_v1 = committed.post_commit_snapshot().unwrap();
+        .unwrap_post_commit_snapshot();
 
     // Post-commit CRC tracks my-app=1, queryable via fast path
     assert_eq!(
@@ -2073,7 +2052,7 @@ async fn test_set_transaction_crc_tracking_and_fast_path(
     );
 
     // Write CRC to disk, reload, verify round-trip and fast path
-    let crc_v1 = write_and_verify_crc(snapshot_v1, &table_path, engine.as_ref());
+    let crc_v1 = write_and_verify_crc(&snapshot_v1, &table_path, engine.as_ref());
     let txns_v1 = crc_v1.set_transaction_state.expect_complete();
     assert_eq!(txns_v1.len(), 1);
     assert!(txns_v1.contains_key("my-app"));
@@ -2098,16 +2077,14 @@ async fn test_set_transaction_crc_tracking_and_fast_path(
     // -- v2: commit with my-app=2 (upsert) + other-app=1 (new) --
     let txn = helper.build_txn(
         snapshot_v1
-            .clone()
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_transaction_id("my-app", 2)
             .with_transaction_id("other-app", 1),
         engine.as_ref(),
     )?;
-    let committed = helper
+    let snapshot_v2 = helper
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
-        .unwrap_committed();
-    let snapshot_v2 = committed.post_commit_snapshot().unwrap();
+        .unwrap_post_commit_snapshot();
 
     // Post-commit CRC tracks updated versions, queryable via fast path
     assert_eq!(
@@ -2126,7 +2103,7 @@ async fn test_set_transaction_crc_tracking_and_fast_path(
     );
 
     // Write CRC to disk, reload, verify round-trip and fast path
-    let crc_v2 = write_and_verify_crc(snapshot_v2, &table_path, engine.as_ref());
+    let crc_v2 = write_and_verify_crc(&snapshot_v2, &table_path, engine.as_ref());
     let txns_v2 = crc_v2.set_transaction_state.expect_complete();
     assert_eq!(txns_v2.len(), 2);
 
@@ -2169,10 +2146,9 @@ async fn test_partial_set_txn_serves_hits_and_falls_through_for_misses(
             .with_transaction_id("v1-app", 1),
         engine.as_ref(),
     )?;
-    let committed = helper
+    let snapshot_v1 = helper
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
-        .unwrap_committed();
-    let snapshot_v1 = committed.post_commit_snapshot().unwrap();
+        .unwrap_post_commit_snapshot();
     snapshot_v1.write_checksum(engine.as_ref())?;
 
     // Strip setTransactions from the v1 CRC so it reloads as Partial(empty).
@@ -2195,10 +2171,9 @@ async fn test_partial_set_txn_serves_hits_and_falls_through_for_misses(
             .with_transaction_id("my-app", 1),
         engine.as_ref(),
     )?;
-    let committed = helper
+    let snapshot_v2 = helper
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
-        .unwrap_committed();
-    let snapshot_v2 = committed.post_commit_snapshot().unwrap();
+        .unwrap_post_commit_snapshot();
 
     let map = snapshot_v2
         .crc_at_version()
@@ -2341,12 +2316,9 @@ async fn test_partial_set_txn_expired_hit_returns_none_via_fast_path(
             .with_transaction_id("my-app", 1),
         engine.as_ref(),
     )?;
-    let committed = helper
+    helper
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
-        .unwrap_committed();
-    committed
-        .post_commit_snapshot()
-        .unwrap()
+        .unwrap_post_commit_snapshot()
         .write_checksum(engine.as_ref())?;
 
     // Strip setTransactions from the v1 CRC so it reloads as Partial(empty).
@@ -2360,10 +2332,9 @@ async fn test_partial_set_txn_expired_hit_returns_none_via_fast_path(
             .with_transaction_id("my-app", 2),
         engine.as_ref(),
     )?;
-    let committed = helper
+    let snapshot_v2 = helper
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
-        .unwrap_committed();
-    let snapshot_v2 = committed.post_commit_snapshot().unwrap();
+        .unwrap_post_commit_snapshot();
 
     let map = snapshot_v2
         .crc_at_version()
@@ -2496,17 +2467,10 @@ async fn test_set_txn_expired_newest_returns_none_not_older_via_log_replay(
 /// subdirectories and would require a recursive walk.
 fn parquet_paths_on_disk(table_path: &str) -> Vec<PathBuf> {
     let url = delta_kernel::try_parse_uri(table_path).unwrap();
-    let dir = url.to_file_path().unwrap();
-    std::fs::read_dir(dir)
+    std::fs::read_dir(url.to_file_path().unwrap())
         .unwrap()
-        .filter_map(|entry| {
-            let path = entry.unwrap().path();
-            if path.extension().is_some_and(|ext| ext == "parquet") {
-                Some(path)
-            } else {
-                None
-            }
-        })
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "parquet"))
         .collect()
 }
 
@@ -2586,22 +2550,20 @@ async fn test_file_histogram_tracks_adds_and_removes_across_bins(
         create_table(&table_path, schema, "test_engine", true),
         engine.as_ref(),
     )?;
-    let committed = helper
+    let snapshot = helper
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
-        .unwrap_committed();
-    let snapshot = committed.post_commit_snapshot().unwrap();
-    let crc_v0 = write_and_verify_crc(snapshot, &table_path, engine.as_ref());
+        .unwrap_post_commit_snapshot();
+    let crc_v0 = write_and_verify_crc(&snapshot, &table_path, engine.as_ref());
     assert_histogram_totals(crc_v0.file_stats().unwrap(), 0, 0);
 
     // ===== v1: insert small file (< 8KB -> bin 0) =====
     let ids: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
     let data: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
-    let (result, _) = insert_data(&helper, snapshot.clone(), &engine, vec![ids, data]).await?;
-    let committed = result.unwrap_committed();
-    let snapshot = committed.post_commit_snapshot().unwrap();
+    let (result, _) = insert_data(&helper, snapshot, &engine, vec![ids, data]).await?;
+    let snapshot = result.unwrap_post_commit_snapshot();
     let disk_sizes = parquet_file_sizes_on_disk(&table_path);
     assert_eq!(disk_sizes.len(), 1);
-    let crc_v1 = write_and_verify_crc(snapshot, &table_path, engine.as_ref());
+    let crc_v1 = write_and_verify_crc(&snapshot, &table_path, engine.as_ref());
     let stats_v1 = crc_v1.file_stats().unwrap();
     assert_histogram_totals(stats_v1, 1, disk_sizes.iter().sum());
 
@@ -2615,9 +2577,8 @@ async fn test_file_histogram_tracks_adds_and_removes_across_bins(
     let ids: ArrayRef = Arc::new(Int32Array::from((0..n).collect::<Vec<_>>()));
     let strings: Vec<String> = (0..n).map(|i| format!("{i:0>100}")).collect();
     let data: ArrayRef = Arc::new(StringArray::from(strings));
-    let (result, _) = insert_data(&helper, snapshot.clone(), &engine, vec![ids, data]).await?;
-    let committed = result.unwrap_committed();
-    let snapshot = committed.post_commit_snapshot().unwrap();
+    let (result, _) = insert_data(&helper, snapshot, &engine, vec![ids, data]).await?;
+    let snapshot = result.unwrap_post_commit_snapshot();
 
     // Cross-check: files land in different bins
     let disk_sizes = parquet_file_sizes_on_disk(&table_path);
@@ -2633,7 +2594,7 @@ async fn test_file_histogram_tracks_adds_and_removes_across_bins(
         "expected large file >= 8KB, got {large_size}"
     );
 
-    let crc_v2 = write_and_verify_crc(snapshot, &table_path, engine.as_ref());
+    let crc_v2 = write_and_verify_crc(&snapshot, &table_path, engine.as_ref());
     let stats_v2 = crc_v2.file_stats().unwrap();
     let hist = stats_v2.file_size_histogram().unwrap();
     assert_eq!(hist.file_counts()[0], 1, "bin 0 should have the small file");
@@ -2643,9 +2604,7 @@ async fn test_file_histogram_tracks_adds_and_removes_across_bins(
     let boundaries = hist.sorted_bin_boundaries();
     let large_bin = boundaries
         .array_windows()
-        .enumerate()
-        .find(|(_, [lo, hi])| large_size >= *lo && large_size < *hi)
-        .map(|(i, _)| i)
+        .position(|[lo, hi]| large_size >= *lo && large_size < *hi)
         .unwrap_or(boundaries.len() - 1);
     assert_eq!(
         hist.file_counts()[large_bin],
@@ -2658,7 +2617,7 @@ async fn test_file_histogram_tracks_adds_and_removes_across_bins(
     let scan = snapshot.clone().scan_builder().build()?;
     let mut txn = begin_transaction_with(
         &helper,
-        snapshot.clone(),
+        snapshot,
         engine.as_ref(),
         delta_kernel::transaction::UpdateTableOperation::Delete,
         "test-engine",
@@ -2668,16 +2627,15 @@ async fn test_file_histogram_tracks_adds_and_removes_across_bins(
     for sm in scan.scan_metadata(engine.as_ref())? {
         helper.stage_file_removals(&mut txn, sm?.scan_files, &state)?;
     }
-    let committed = helper
+    let snapshot = helper
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
-        .unwrap_committed();
-    let snapshot = committed.post_commit_snapshot().unwrap();
+        .unwrap_post_commit_snapshot();
 
     // Delete physical parquet files so disk ground truth reflects the empty table
     delete_parquet_files_on_disk(&table_path);
     assert!(parquet_file_sizes_on_disk(&table_path).is_empty());
 
-    let crc_v3 = write_and_verify_crc(snapshot, &table_path, engine.as_ref());
+    let crc_v3 = write_and_verify_crc(&snapshot, &table_path, engine.as_ref());
     assert_histogram_totals(crc_v3.file_stats().unwrap(), 0, 0);
 
     Ok(())
@@ -2700,8 +2658,7 @@ async fn test_file_histogram_survives_disk_round_trip_then_delta_merge(
     // v1: insert data and write CRC to disk
     let col1: ArrayRef = Arc::new(Int32Array::from((1..=10).collect::<Vec<_>>()));
     let (result, _) = insert_data(&helper, snapshot_v0.clone(), &engine, vec![col1]).await?;
-    let committed = result.unwrap_committed();
-    let snapshot_v1 = committed.post_commit_snapshot().unwrap();
+    let snapshot_v1 = result.unwrap_post_commit_snapshot();
     let v1_bytes = snapshot_v1
         .crc_at_version()
         .unwrap()
@@ -2785,8 +2742,7 @@ async fn test_file_histogram_with_bin_type_and_operation_type(
     let snapshot_v0 = committed.post_commit_snapshot().unwrap();
     let col: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
     let (result, _) = insert_data(&helper, snapshot_v0.clone(), &engine, vec![col]).await?;
-    let committed = result.unwrap_committed();
-    let snapshot_v1 = committed.post_commit_snapshot().unwrap();
+    let snapshot_v1 = result.unwrap_post_commit_snapshot();
     snapshot_v1.write_checksum(engine.as_ref())?;
 
     let v1_disk_sizes = parquet_file_sizes_on_disk(&table_path);

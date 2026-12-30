@@ -21,15 +21,13 @@ pub(super) fn eval_prefix_sum(
 
         let mut offsets = Vec::with_capacity(batch.num_rows());
         for row_idx in 0..batch.num_rows() {
-            if values.is_valid(row_idx) {
-                offsets.push(Some(running_total));
-                running_total =
-                    i64::checked_add(running_total, values.value(row_idx)).ok_or_else(|| {
-                        KernelError::generic("SyncPlanExecutor PrefixSum overflowed i64")
-                    })?;
-            } else {
+            if !values.is_valid(row_idx) {
                 offsets.push(None);
+                continue;
             }
+            offsets.push(Some(running_total));
+            running_total = i64::checked_add(running_total, values.value(row_idx))
+                .ok_or_else(|| KernelError::generic("SyncPlanExecutor PrefixSum overflowed i64"))?;
         }
         let mut columns = batch.columns().to_vec();
         columns.push(Arc::new(Int64Array::from(offsets)));
@@ -197,10 +195,8 @@ mod tests {
             vec![Arc::new(stats)],
             Some(NullBuffer::from(vec![true, true, true, false, true, true])),
         )?;
-        let batch = RecordBatch::try_new(
-            Arc::new(ArrowSchema::try_from_kernel(&input_schema)?),
-            vec![Arc::new(outer)],
-        )?;
+        let schema = Arc::new(ArrowSchema::try_from_kernel(&input_schema)?);
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(outer)])?;
         // Slice away the first row to exercise validity buffers with nonzero offsets.
         let input = if split_batches {
             vec![batch.slice(1, 3), batch.slice(4, 2)]

@@ -288,8 +288,7 @@ mod test {
 
     #[test]
     fn test_staged_commit_url_rejects_empty_filename() {
-        let table_root = Url::from_str(TABLE_ROOT).unwrap();
-        let err = LogPath::staged_commit_url(table_root, "").unwrap_err();
+        let err = LogPath::staged_commit_url(Url::from_str(TABLE_ROOT).unwrap(), "").unwrap_err();
         assert!(matches!(err, KernelError::InvalidLogPath(_)), "{err:?}");
     }
 }

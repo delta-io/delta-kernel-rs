@@ -331,11 +331,10 @@ async fn write_json_to_store(
     actions: Vec<Action>,
     filename: &str,
 ) -> KernelResult<()> {
-    let json_lines: Vec<String> = actions
+    let content = actions
         .into_iter()
         .map(|action| serde_json::to_string(&action).expect("action to string"))
-        .collect();
-    let content = json_lines.join("\n");
+        .join("\n");
     let checkpoint_path = format!("_delta_log/{filename}");
 
     store
@@ -5601,10 +5600,8 @@ async fn test_try_new_with_crc_file_rejects_invalid_path(
         ..Default::default()
     })
     .await;
-    let url = Url::parse(path).unwrap();
-    let crc_path = ParsedLogPath::new(url).unwrap();
-    let result = log_segment.try_new_with_crc_file(crc_path);
-    assert_result_error_with_message(result, expected_error);
+    let crc_path = ParsedLogPath::new(Url::parse(path).unwrap()).unwrap();
+    assert_result_error_with_message(log_segment.try_new_with_crc_file(crc_path), expected_error);
 }
 
 #[tokio::test]

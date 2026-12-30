@@ -34,9 +34,8 @@ fn setup_test_mt() -> (
 ) {
     let storage = Arc::new(InMemory::new());
     let table_root = Url::parse("memory:///").unwrap();
-    let executor = Arc::new(TokioMultiThreadExecutor::new(
-        tokio::runtime::Handle::current(),
-    ));
+    let handle = tokio::runtime::Handle::current();
+    let executor = Arc::new(TokioMultiThreadExecutor::new(handle));
     let engine = Arc::new(
         DefaultEngineBuilder::new(storage.clone())
             .with_task_executor(executor)

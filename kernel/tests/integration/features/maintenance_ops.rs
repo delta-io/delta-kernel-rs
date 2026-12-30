@@ -37,10 +37,9 @@ async fn test_checkpoint_and_checksum_return_updated_snapshots(
         builder = builder.with_table_properties([("delta.feature.v2Checkpoint", "supported")]);
     }
     let txn = helper.build_txn(builder, engine.as_ref())?;
-    let committed = helper
+    let snapshot = helper
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
-        .unwrap_committed();
-    let snapshot = committed.post_commit_snapshot().unwrap();
+        .unwrap_post_commit_snapshot();
 
     // Precondition: no checkpoint, no CRC
     let seg = snapshot.log_segment();
@@ -98,10 +97,9 @@ async fn test_checkpoint_already_exists(
         builder = builder.with_table_properties([("delta.feature.v2Checkpoint", "supported")]);
     }
     let txn = helper.build_txn(builder, engine.as_ref())?;
-    let committed = helper
+    let snapshot = helper
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
-        .unwrap_committed();
-    let snapshot = committed.post_commit_snapshot().unwrap();
+        .unwrap_post_commit_snapshot();
 
     // First checkpoint writes successfully
     let (result, snapshot_w_ckpt) = snapshot.checkpoint(engine.as_ref(), None)?;

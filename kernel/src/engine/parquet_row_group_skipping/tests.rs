@@ -776,8 +776,7 @@ fn timestamp_footer_stats_match_arrow_microsecond_cast(
     #[case] expected: i64,
     #[values(None, Some("UTC"))] timezone: Option<&str>,
 ) {
-    let bytes = write_timestamp_parquet(unit, timezone, &["ts"], &[&[raw]]);
-    let builder = parquet_reader(bytes);
+    let builder = parquet_reader(write_timestamp_parquet(unit, timezone, &["ts"], &[&[raw]]));
     let predicate = column_pred!("ts");
     let filter = RowGroupFilter::new(builder.metadata().row_group(0), &predicate);
     let (data_type, scalar) = timestamp_kind(timezone);
@@ -842,12 +841,11 @@ fn timestamp_footer_stat_overflow_keeps_row_group(
             &Predicate::from_expr(expr!(col("ts") < lit(scalar(min))))
         ));
     }
-    if let Some(max) = expected_max {
-        assert!(!RowGroupFilter::apply(
-            row_group,
-            &Predicate::from_expr(expr!(col("ts") > lit(scalar(max))))
-        ));
-    }
+    let Some(max) = expected_max else { return };
+    assert!(!RowGroupFilter::apply(
+        row_group,
+        &Predicate::from_expr(expr!(col("ts") > lit(scalar(max))))
+    ));
 }
 
 #[rstest]
@@ -1190,13 +1188,9 @@ fn decimal_missing_bounds_do_not_prune_matching_groups(
                 let bytes = |value: i128| {
                     FixedLenByteArray::from(value.to_be_bytes()[16 - width..].to_vec())
                 };
-                Statistics::fixed_len_byte_array(
-                    has_min.then(|| bytes(1_050)),
-                    has_max.then(|| bytes(2_000)),
-                    None,
-                    Some(0),
-                    false,
-                )
+                let min = has_min.then(|| bytes(1_050));
+                let max = has_max.then(|| bytes(2_000));
+                Statistics::fixed_len_byte_array(min, max, None, Some(0), false)
             }
             physical_type => panic!("Unexpected decimal physical type: {physical_type:?}"),
         };
@@ -1283,15 +1277,11 @@ fn timestamp_checkpoint_stats_rescale_before_widening(
         CheckpointRowGroupFilter::new(builder.metadata().row_group(0), &predicate, &NO_PARTITIONS);
     let (data_type, scalar) = timestamp_kind(timezone);
     let (actual, expected) = if stat == MIN_VALUES {
-        (
-            filter.get_min_stat(&column_name!("ts"), &data_type),
-            1_001_000,
-        )
+        let stat = filter.get_min_stat(&column_name!("ts"), &data_type);
+        (stat, 1_001_000)
     } else {
-        (
-            filter.get_max_stat(&column_name!("ts"), &data_type),
-            1_001_999,
-        )
+        let stat = filter.get_max_stat(&column_name!("ts"), &data_type);
+        (stat, 1_001_999)
     };
     assert_eq!(actual, Some(scalar(expected)));
 }
@@ -1302,8 +1292,7 @@ fn decimal_checkpoint_stats_rescale_footer_scale(
     #[values(MIN_VALUES, MAX_VALUES)] stat: &str,
 ) {
     let col_path = ["add", "stats_parsed", stat, "d"];
-    let bytes = write_decimal_parquet(precision, 2, &col_path, &[&[6_789]]);
-    let builder = parquet_reader(bytes);
+    let builder = parquet_reader(write_decimal_parquet(precision, 2, &col_path, &[&[6_789]]));
     let predicate = column_pred!("d");
     let filter =
         CheckpointRowGroupFilter::new(builder.metadata().row_group(0), &predicate, &NO_PARTITIONS);
@@ -1583,11 +1572,8 @@ fn wrap_in_nested_struct(col_path: &[&str], values: ArrayRef) -> (Arc<Field>, Ar
     let mut array: ArrayRef = values;
     for &name in col_path[..col_path.len() - 1].iter().rev() {
         let struct_array = StructArray::from(vec![(field.clone(), array)]);
-        field = Arc::new(Field::new(
-            name,
-            ArrowDataType::Struct(Fields::from(vec![field])),
-            true,
-        ));
+        let data_type = ArrowDataType::Struct(Fields::from(vec![field]));
+        field = Arc::new(Field::new(name, data_type, true));
         array = Arc::new(struct_array);
     }
     (field, array)
@@ -1601,11 +1587,8 @@ fn build_stat_column(
 ) -> (Arc<Field>, Arc<dyn crate::arrow::array::Array>) {
     let (col_field, col_array) = wrap_in_nested_struct(col_path, values);
     let stat_struct = StructArray::from(vec![(col_field.clone(), col_array)]);
-    let stat_field = Arc::new(Field::new(
-        stat_name,
-        ArrowDataType::Struct(Fields::from(vec![col_field])),
-        true,
-    ));
+    let data_type = ArrowDataType::Struct(Fields::from(vec![col_field]));
+    let stat_field = Arc::new(Field::new(stat_name, data_type, true));
     (stat_field, Arc::new(stat_struct))
 }
 
@@ -1624,43 +1607,28 @@ fn write_checkpoint_parquet(
     col_path: &[&str],
     part_values: Option<&[Option<&str>]>,
 ) -> tempfile::NamedTempFile {
-    let (min_f, min_a) = build_stat_column(
-        MIN_VALUES,
-        col_path,
-        Arc::new(Int64Array::from(min_values.to_vec())),
-    );
-    let (max_f, max_a) = build_stat_column(
-        MAX_VALUES,
-        col_path,
-        Arc::new(Int64Array::from(max_values.to_vec())),
-    );
-    let (nc_f, nc_a) = build_stat_column(
-        NULL_COUNT,
-        col_path,
-        Arc::new(Int64Array::from(null_counts.to_vec())),
-    );
+    let values = Arc::new(Int64Array::from(min_values.to_vec()));
+    let (min_f, min_a) = build_stat_column(MIN_VALUES, col_path, values);
+    let values = Arc::new(Int64Array::from(max_values.to_vec()));
+    let (max_f, max_a) = build_stat_column(MAX_VALUES, col_path, values);
+    let values = Arc::new(Int64Array::from(null_counts.to_vec()));
+    let (nc_f, nc_a) = build_stat_column(NULL_COUNT, col_path, values);
 
     let stats_struct = StructArray::from(vec![
         (min_f.clone(), min_a),
         (max_f.clone(), max_a),
         (nc_f.clone(), nc_a),
     ]);
-    let stats_parsed_field = Arc::new(Field::new(
-        "stats_parsed",
-        ArrowDataType::Struct(Fields::from(vec![min_f, max_f, nc_f])),
-        true,
-    ));
+    let data_type = ArrowDataType::Struct(Fields::from(vec![min_f, max_f, nc_f]));
+    let stats_parsed_field = Arc::new(Field::new("stats_parsed", data_type, true));
 
     let mut add_children: Vec<(Arc<Field>, Arc<dyn crate::arrow::array::Array>)> =
         vec![(stats_parsed_field, Arc::new(stats_struct))];
 
     if let Some(part_values) = part_values {
         let part_col_field = Arc::new(Field::new("part_col", ArrowDataType::Utf8, true));
-        let pv_parsed_field = Arc::new(Field::new(
-            "partitionValues_parsed",
-            ArrowDataType::Struct(Fields::from(vec![part_col_field.clone()])),
-            true,
-        ));
+        let data_type = ArrowDataType::Struct(Fields::from(vec![part_col_field.clone()]));
+        let pv_parsed_field = Arc::new(Field::new("partitionValues_parsed", data_type, true));
         let part_col = Arc::new(StringArray::from(part_values.to_vec()));
         let pv_struct = StructArray::from(vec![(part_col_field.clone(), part_col as _)]);
         add_children.push((pv_parsed_field, Arc::new(pv_struct)));
@@ -1685,8 +1653,7 @@ fn checkpoint_row_group_metadata(
     tmp: &tempfile::NamedTempFile,
 ) -> crate::parquet::file::metadata::ParquetMetaData {
     let file = File::open(tmp.path()).unwrap();
-    let reader = SerializedFileReader::new(file).unwrap();
-    reader.metadata().clone()
+    SerializedFileReader::new(file).unwrap().metadata().clone()
 }
 
 #[test]
@@ -2125,21 +2092,10 @@ fn checkpoint_filter_partition_is_null_prunes_when_all_values_present() {
 fn checkpoint_filter_multi_row_group_skipping() {
     // Build schema: add.stats_parsed.{minValues,maxValues,nullCount}.x (INT64)
     let col_field = Arc::new(Field::new("x", ArrowDataType::Int64, true));
-    let min_field = Arc::new(Field::new(
-        MIN_VALUES,
-        ArrowDataType::Struct(Fields::from(vec![col_field.clone()])),
-        true,
-    ));
-    let max_field = Arc::new(Field::new(
-        MAX_VALUES,
-        ArrowDataType::Struct(Fields::from(vec![col_field.clone()])),
-        true,
-    ));
-    let nc_field = Arc::new(Field::new(
-        NULL_COUNT,
-        ArrowDataType::Struct(Fields::from(vec![col_field.clone()])),
-        true,
-    ));
+    let stat_type = ArrowDataType::Struct(Fields::from(vec![col_field.clone()]));
+    let min_field = Arc::new(Field::new(MIN_VALUES, stat_type.clone(), true));
+    let max_field = Arc::new(Field::new(MAX_VALUES, stat_type.clone(), true));
+    let nc_field = Arc::new(Field::new(NULL_COUNT, stat_type, true));
     let stats_field = Arc::new(Field::new(
         "stats_parsed",
         ArrowDataType::Struct(Fields::from(vec![
@@ -2149,11 +2105,8 @@ fn checkpoint_filter_multi_row_group_skipping() {
         ])),
         true,
     ));
-    let add_field = Arc::new(Field::new(
-        "add",
-        ArrowDataType::Struct(Fields::from(vec![stats_field.clone()])),
-        true,
-    ));
+    let data_type = ArrowDataType::Struct(Fields::from(vec![stats_field.clone()]));
+    let add_field = Arc::new(Field::new("add", data_type, true));
     let schema = Arc::new(ArrowSchema::new(vec![add_field]));
 
     let make_batch = |mins: &[i64], maxs: &[i64], ncs: &[i64]| {
@@ -2188,8 +2141,7 @@ fn checkpoint_filter_multi_row_group_skipping() {
         .unwrap();
     writer.close().unwrap();
 
-    let file = File::open(tmp.path()).unwrap();
-    let builder = parquet_reader(file);
+    let builder = parquet_reader(File::open(tmp.path()).unwrap());
     assert_eq!(builder.metadata().num_row_groups(), 2);
 
     let predicate = Predicate::from_expr(expr!(col("x") > 500i64));

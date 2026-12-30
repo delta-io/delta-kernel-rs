@@ -122,6 +122,7 @@ impl ParquetHandler for MeteredParquetHandler {
 mod tests {
     use std::sync::Arc;
 
+    use test_utils::assert_result_error_with_message;
     use url::Url;
 
     use super::*;
@@ -218,12 +219,7 @@ mod tests {
         // THEN: The result and the event distinguish empty files from failed writes.
         match write_size {
             Some(size) => assert_eq!(result.unwrap(), size),
-            None => assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("does not support writes")
-            ),
+            None => assert_result_error_with_message(result, "does not support writes"),
         }
         let events = reporter.events();
         let [MetricEvent::ParquetWriteCompleted(write)] = events.as_slice() else {

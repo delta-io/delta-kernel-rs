@@ -25,7 +25,9 @@ use crate::content_tree::{
     EXISTING_ROWS_COUNT, LOWER_BOUND, MANIFEST_INFO, MODIFIED_ROWS_COUNT, NAN_VALUE_COUNT,
     NULL_VALUE_COUNT, RECORD_COUNT, REPLACED_ROWS_COUNT, TOTAL_BYTES, UPPER_BOUND, VALUE_COUNT,
 };
-use crate::expressions::{ColumnName, Expression, ExpressionRef, Predicate as Pred, lit, null_lit};
+use crate::expressions::{
+    ColumnName, Expression, ExpressionRef, Predicate as Pred, col, lit, null_lit,
+};
 use crate::schema::{
     ColumnMetadataKey, DataType, MetadataValue, PrimitiveType, StructField, StructType,
 };
@@ -849,10 +851,7 @@ fn assemble_parsed_stats_expr(
             // not rows, so its rows come from `manifest_info` instead.
             NUM_RECORDS => Expression::case_when(
                 [
-                    (
-                        content_type_is(DataContentType::Data),
-                        Expression::column([RECORD_COUNT]),
-                    ),
+                    (content_type_is(DataContentType::Data), col!(RECORD_COUNT)),
                     (
                         content_type_is(DataContentType::DataManifest),
                         manifest_row_count(),
@@ -882,7 +881,7 @@ fn assemble_parsed_stats_expr(
 
 /// Whether an entry row has `content_type`.
 fn content_type_is(content_type: DataContentType) -> Pred {
-    Pred::eq(Expression::column([CONTENT_TYPE]), lit(content_type as i32))
+    Pred::eq(col!(CONTENT_TYPE), lit(content_type as i32))
 }
 
 /// The rows of every entry of the manifest a manifest entry references, live or not.
@@ -972,15 +971,15 @@ fn aligned_struct_expr(
             child_names().collect::<Vec<_>>(),
         )));
     }
-    Ok(Expression::struct_from(
-        children.into_iter().map(|(_, expr)| expr),
-    ))
+    let exprs = children.into_iter().map(|(_, expr)| expr);
+    Ok(Expression::struct_from(exprs))
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
 
+    use itertools::Itertools;
     use rstest::rstest;
 
     use super::*;
@@ -1251,12 +1250,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::array(DataType::Array(Box::new(ArrayType::new(DataType::INTEGER, false))))]
-    #[case::map(DataType::Map(Box::new(MapType::new(
-        DataType::STRING,
-        DataType::INTEGER,
-        false
-    ))))]
+    #[case::array(DataType::from(ArrayType::new(DataType::INTEGER, false)))]
+    #[case::map(DataType::from(MapType::new(DataType::STRING, DataType::INTEGER, false)))]
     fn stats_schema_complex_leaf_is_omitted(#[case] data_type: DataType) {
         // Array element / map key-value nodes carry no field-id context, so they produce no leaf
         // stats. The column is omitted rather than emitting an unbuildable empty stats struct.
@@ -1270,7 +1265,7 @@ mod tests {
     fn stats_schema_struct_of_only_complex_is_omitted() {
         let inner = StructType::new_unchecked([field_with_id(
             "f0",
-            DataType::Array(Box::new(ArrayType::new(DataType::FLOAT, true))),
+            DataType::from(ArrayType::new(DataType::FLOAT, true)),
             true,
             2,
         )]);
@@ -1287,7 +1282,7 @@ mod tests {
             field_with_id("p", DataType::INTEGER, true, 2),
             field_with_id(
                 "a",
-                DataType::Array(Box::new(ArrayType::new(DataType::FLOAT, true))),
+                DataType::from(ArrayType::new(DataType::FLOAT, true)),
                 true,
                 3,
             ),
@@ -1780,17 +1775,13 @@ mod tests {
             field_with_id("id", DataType::LONG, false, 0),
             field_with_id(
                 "arr",
-                DataType::Array(Box::new(ArrayType::new(DataType::INTEGER, true))),
+                DataType::from(ArrayType::new(DataType::INTEGER, true)),
                 true,
                 1,
             ),
             field_with_id(
                 "m",
-                DataType::Map(Box::new(MapType::new(
-                    DataType::STRING,
-                    DataType::INTEGER,
-                    true,
-                ))),
+                DataType::from(MapType::new(DataType::STRING, DataType::INTEGER, true)),
                 true,
                 2,
             ),
@@ -2218,11 +2209,9 @@ mod tests {
         ) -> KernelResult<String> {
             self.visit(path)?;
             let scope = projection.map_or(String::new(), |scopes| {
-                let names = scopes.categories.map(|scope| {
-                    scope.map_or("-".to_string(), |s| {
-                        s.field_names().cloned().collect::<Vec<_>>().join(",")
-                    })
-                });
+                let names = scopes
+                    .categories
+                    .map(|scope| scope.map_or("-".to_string(), |s| s.field_names().join(",")));
                 format!("[{}]", names.join("|"))
             });
             Ok(format!("{}{scope}{{{}}}", field.name(), children.join(",")))
@@ -2346,9 +2335,8 @@ mod tests {
             DELETED_ROWS_COUNT,
             REPLACED_ROWS_COUNT,
         ];
-        StructType::new_unchecked(
-            rows_counts.map(|name| StructField::not_null(name, DataType::LONG)),
-        )
+        let row_fields = rows_counts.map(|name| StructField::not_null(name, DataType::LONG));
+        StructType::new_unchecked(row_fields)
     }
 
     /// The input schema the conversion reads: `content_stats` read with [`projected_stats_schema`],
@@ -2845,9 +2833,7 @@ mod tests {
             min_values: stat_cols(["id", "score"]),
             max_values: stat_cols(["id", "score"]),
         });
-        assert_result_error_with_message(
-            parsed_stats_expression(&table, &delta),
-            "but the table walk produced",
-        );
+        let result = parsed_stats_expression(&table, &delta);
+        assert_result_error_with_message(result, "but the table walk produced");
     }
 }

@@ -262,14 +262,12 @@ fn expect_extern_result_error<T>(
     res: ExternResult<T>,
     expected_etype: FFIKernelError,
 ) -> EngineErrorWithMessage {
-    match res {
-        ExternResult::Err(e) => {
-            let error = unsafe { recover_error(e) };
-            assert_eq!(error.etype, expected_etype);
-            error
-        }
-        _ => panic!("Expected error of type '{expected_etype:?}'"),
-    }
+    let ExternResult::Err(e) = res else {
+        panic!("Expected error of type '{expected_etype:?}'")
+    };
+    let error = unsafe { recover_error(e) };
+    assert_eq!(error.etype, expected_etype);
+    error
 }
 
 /// Assert that `timestamp` (milliseconds since the Unix epoch) was written within the last day.

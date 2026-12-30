@@ -1,0 +1,20 @@
+id: join-binding
+language: Rust
+severity: hint
+message: Join the iterator directly if the vector is used only here and Display is equivalent.
+files: ['{kernel,test-utils}/{src,tests}/**/*.rs']
+rule:
+  any:
+    - pattern: 'let $V: Vec<$T> = $ITER.collect();'
+    - pattern: 'let $V: Vec<$T> = $ITER.collect_vec();'
+  precedes:
+    any:
+      - pattern: 'let $OUT = $V.join($SEP);'
+      - any: [{kind: tuple_expression}, {kind: expression_statement}]
+        has:
+          pattern: '$V.join($SEP)'
+          stopBy: {any: [{kind: block}, {kind: closure_expression}, {kind: match_arm}]}
+      - pattern: 'format!($FMT, $V.join($SEP))'
+      - pattern: 'write!($DST, $FMT, $V.join($SEP))'
+constraints:
+  SEP: {kind: string_literal}

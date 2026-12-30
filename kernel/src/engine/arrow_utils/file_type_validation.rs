@@ -99,11 +99,10 @@ fn validate_checksum_format(checksum: Option<&str>) -> Result<(), &'static str> 
     let is_lowercase_hex = digest
         .bytes()
         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-    if digest.len() == hex_length && is_lowercase_hex {
-        Ok(())
-    } else {
-        Err("`checksum` digest is not the lowercase hex its algorithm requires")
+    if digest.len() != hex_length || !is_lowercase_hex {
+        return Err("`checksum` digest is not the lowercase hex its algorithm requires");
     }
+    Ok(())
 }
 
 /// A present `file` value: row `row` of the sub-field columns `columns`.
@@ -153,7 +152,7 @@ struct FileColumns<'a> {
 }
 
 impl<'a> FileColumns<'a> {
-    fn new(file: &'a StructArray) -> KernelResult<Self> {
+    fn try_new(file: &'a StructArray) -> KernelResult<Self> {
         let field = |name: &str| {
             file.column_by_name(name)
                 .ok_or_else(|| make_arrow_error(format!("`file` value is missing field '{name}'")))
@@ -427,7 +426,7 @@ fn visit_file(
     path: &[String],
     check: &impl Fn(&FileValue<'_>) -> Result<(), Cow<'static, str>>,
 ) -> KernelResult<()> {
-    let columns = FileColumns::new(file)?;
+    let columns = FileColumns::try_new(file)?;
     for row in (0..file.len()).filter(|&row| present[row]) {
         check(&FileValue {
             columns: &columns,
@@ -574,11 +573,8 @@ mod tests {
                         Arc::new(file) as ArrayRef,
                     ),
                 ]);
-                let entries_field = Arc::new(Field::new(
-                    "key_value",
-                    ArrowDataType::Struct(Fields::from(entries.fields().to_vec())),
-                    false,
-                ));
+                let entry_type = ArrowDataType::Struct(Fields::from(entries.fields().to_vec()));
+                let entries_field = Arc::new(Field::new("key_value", entry_type, false));
                 (
                     Arc::new(MapArray::new(
                         entries_field,
@@ -625,12 +621,9 @@ mod tests {
         offsets: &[i32],
         nulls: Option<NullBuffer>,
     ) -> (StructArray, StructType) {
-        let list = ListArray::new(
-            Arc::new(Field::new("element", file.data_type().clone(), true)),
-            OffsetBuffer::new(offsets.to_vec().into()),
-            Arc::new(file),
-            nulls,
-        );
+        let item = Arc::new(Field::new("element", file.data_type().clone(), true));
+        let offsets = OffsetBuffer::new(offsets.to_vec().into());
+        let list = ListArray::new(item, offsets, Arc::new(file), nulls);
         array_column(Arc::new(list))
     }
 
@@ -671,12 +664,8 @@ mod tests {
         assert_no_referent(validate_file_values_for_read(&data, &schema), "a");
 
         let file = file_array(&[INVALID, INVALID, VALID, VALID]);
-        let list = FixedSizeListArray::new(
-            Arc::new(Field::new("element", file.data_type().clone(), true)),
-            2,
-            Arc::new(file),
-            None,
-        );
+        let element = Arc::new(Field::new("element", file.data_type().clone(), true));
+        let list = FixedSizeListArray::new(element, 2, Arc::new(file), None);
         let (data, schema) = array_column(Arc::new(list));
         validate_file_values_for_read(&data.slice(1, 1), &schema).unwrap();
         assert_no_referent(validate_file_values_for_read(&data, &schema), "a");
@@ -687,13 +676,10 @@ mod tests {
     fn large_list_view_values_follow_present_rows() {
         let large_list_view = |offsets: Vec<i64>, sizes: Vec<i64>, nulls| {
             let file = file_array(&[VALID, INVALID]);
-            let list = LargeListViewArray::new(
-                Arc::new(Field::new("element", file.data_type().clone(), true)),
-                ScalarBuffer::from(offsets),
-                ScalarBuffer::from(sizes),
-                Arc::new(file),
-                nulls,
-            );
+            let item = Arc::new(Field::new("element", file.data_type().clone(), true));
+            let offsets = ScalarBuffer::from(offsets);
+            let sizes = ScalarBuffer::from(sizes);
+            let list = LargeListViewArray::new(item, offsets, sizes, Arc::new(file), nulls);
             array_column(Arc::new(list))
         };
         // Both rows view the valid value; only the null row's view reaches the invalid one.
@@ -710,13 +696,10 @@ mod tests {
     fn list_view_values_follow_present_rows() {
         let list_view = |offsets: Vec<i32>, nulls| {
             let file = file_array(&[VALID, INVALID]);
-            let list = ListViewArray::new(
-                Arc::new(Field::new("element", file.data_type().clone(), true)),
-                ScalarBuffer::from(offsets),
-                ScalarBuffer::from(vec![1, 1]),
-                Arc::new(file),
-                nulls,
-            );
+            let item = Arc::new(Field::new("element", file.data_type().clone(), true));
+            let offsets = ScalarBuffer::from(offsets);
+            let sizes = ScalarBuffer::from(vec![1, 1]);
+            let list = ListViewArray::new(item, offsets, sizes, Arc::new(file), nulls);
             array_column(Arc::new(list))
         };
         // Row 0 is null and covers the invalid value; row 1 covers the valid one.
@@ -732,12 +715,8 @@ mod tests {
     fn fixed_size_list_values_follow_present_rows() {
         let fixed_size_list = |nulls| {
             let file = file_array(&[VALID, INVALID]);
-            let list = FixedSizeListArray::new(
-                Arc::new(Field::new("element", file.data_type().clone(), true)),
-                1,
-                Arc::new(file),
-                nulls,
-            );
+            let element = Arc::new(Field::new("element", file.data_type().clone(), true));
+            let list = FixedSizeListArray::new(element, 1, Arc::new(file), nulls);
             array_column(Arc::new(list))
         };
         let (data, schema) = fixed_size_list(Some(NullBuffer::from(vec![true, false])));
@@ -752,12 +731,9 @@ mod tests {
     fn large_list_and_map_values_follow_present_rows() {
         let large_list = |nulls| {
             let file = file_array(&[VALID, INVALID]);
-            let list = LargeListArray::new(
-                Arc::new(Field::new("element", file.data_type().clone(), true)),
-                OffsetBuffer::new(vec![0i64, 1, 2].into()),
-                Arc::new(file),
-                nulls,
-            );
+            let item = Arc::new(Field::new("element", file.data_type().clone(), true));
+            let offsets = OffsetBuffer::new(vec![0i64, 1, 2].into());
+            let list = LargeListArray::new(item, offsets, Arc::new(file), nulls);
             array_column(Arc::new(list))
         };
         let (data, schema) = large_list(Some(NullBuffer::from(vec![true, false])));
@@ -777,11 +753,8 @@ mod tests {
                     Arc::new(file) as ArrayRef,
                 ),
             ]);
-            let entries_field = Arc::new(Field::new(
-                "key_value",
-                ArrowDataType::Struct(Fields::from(entries.fields().to_vec())),
-                false,
-            ));
+            let entry_type = ArrowDataType::Struct(Fields::from(entries.fields().to_vec()));
+            let entries_field = Arc::new(Field::new("key_value", entry_type, false));
             let map = MapArray::new(
                 entries_field,
                 OffsetBuffer::from_lengths([1, 1]),
@@ -816,21 +789,16 @@ mod tests {
             Some(NullBuffer::from(vec![true, false])),
         )
         .unwrap();
-        let list = ListArray::new(
-            Arc::new(Field::new("element", element.data_type().clone(), true)),
-            OffsetBuffer::from_lengths([2]),
-            Arc::new(element),
-            None,
-        );
+        let item = Arc::new(Field::new("element", element.data_type().clone(), true));
+        let offsets = OffsetBuffer::from_lengths([2]);
+        let list = ListArray::new(item, offsets, Arc::new(element), None);
         let data = StructArray::from(vec![(
             Arc::new(Field::new("a", list.data_type().clone(), true)),
             Arc::new(list) as ArrayRef,
         )]);
         let inner = StructType::new_unchecked([StructField::nullable("f", DataType::file_type())]);
-        let schema = StructType::new_unchecked([StructField::nullable(
-            "a",
-            ArrayType::new(DataType::from(inner), true),
-        )]);
+        let schema =
+            StructType::new_unchecked([StructField::nullable("a", ArrayType::new(inner, true))]);
         validate_file_values_for_read(&data, &schema).unwrap();
     }
 
@@ -1075,8 +1043,7 @@ mod tests {
         let other_index = fields.iter().position(|f| f.name() == other).unwrap();
         columns[other_index] =
             crate::arrow::array::new_null_array(columns[other_index].data_type(), 1);
-        let file = StructArray::try_new(fields, columns, nulls).unwrap();
-        let (data, schema) = top_level(file);
+        let (data, schema) = top_level(StructArray::try_new(fields, columns, nulls).unwrap());
         assert_no_referent(validate_file_values_for_read(&data, &schema), "f");
     }
 }

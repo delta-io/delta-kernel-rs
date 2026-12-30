@@ -3,7 +3,7 @@
 //! # Invariants
 //!
 //! The rules Kernel applies to column defaults, and where each comes from. This applies to
-//! [`ColumnDefault::new`], [`validate_column_defaults_metadata`], and the IcebergCompatV3 warnings
+//! [`ColumnDefault::try_new`], [`validate_column_defaults_metadata`], and IcebergCompatV3 warnings
 //! in [`crate::table_features`]. Rules that follow the protocol are stated plainly; only kernel
 //! divergences are called out as such.
 //!
@@ -55,7 +55,7 @@ impl<'a> ColumnDefault<'a> {
     /// Returns a [`KernelError::schema`] when `data_type` is a Variant or a File and `raw_sql` is
     /// not `NULL` (case-insensitive). A non-`NULL` default on an Array, Map, or Struct column is
     /// accepted; the kernel cannot parse it, so [`to_scalar`](Self::to_scalar) returns `None`.
-    pub(crate) fn new(raw_sql: String, data_type: &'a DataType) -> KernelResult<Self> {
+    pub(crate) fn try_new(raw_sql: String, data_type: &'a DataType) -> KernelResult<Self> {
         let is_null = raw_sql.trim().eq_ignore_ascii_case("null");
 
         if matches!(data_type, DataType::Variant(_)) && !is_null {
@@ -267,7 +267,7 @@ mod tests {
             .num_days() as i32
     }
 
-    /// Expected outcome of [`ColumnDefault::new`] for one `(raw_sql, data_type)` pair.
+    /// Expected outcome of [`ColumnDefault::try_new`] for one `(raw_sql, data_type)` pair.
     #[derive(Debug)]
     enum Expect {
         /// `to_scalar` yields `Some(this)`.
@@ -324,7 +324,7 @@ mod tests {
         #[case] data_type: DataType,
         #[case] expect: Expect,
     ) {
-        match (ColumnDefault::new(raw_sql.into(), &data_type), expect) {
+        match (ColumnDefault::try_new(raw_sql.into(), &data_type), expect) {
             (Ok(d), Expect::Parsed(scalar)) => {
                 assert_eq!(d.raw_sql(), raw_sql);
                 assert_eq!(d.data_type(), &data_type);

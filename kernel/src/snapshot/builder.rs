@@ -556,31 +556,29 @@ impl<Mode> SnapshotBuilder<Mode> {
         // TODO(#3421): Move this Delta error classification into validate_catalog_managed_log_tail
         // when CommitRangeBuilder::build and its callers migrate to `Result`.
         validate_catalog_managed_log_tail(None, version, max_catalog_version, log_tail).map_err(
-            |error| match error.without_backtrace() {
-                KernelError::LogTailVersionsNotContiguous {
+            |error| {
+                if let KernelError::LogTailVersionsNotContiguous {
                     first_version,
                     second_version,
-                } if first_version
-                    .checked_add(1)
-                    .is_some_and(|next| next < *second_version)
+                } = error.without_backtrace()
+                    && first_version
+                        .checked_add(1)
+                        .is_some_and(|next| next < *second_version)
                     && log_tail
                         .windows(2)
-                        .all(|pair| pair[0].version < pair[1].version) =>
+                        .all(|pair| pair[0].version < pair[1].version)
+                    && let (Some(first), Some(last)) = (log_tail.first(), log_tail.last())
                 {
-                    match (log_tail.first(), log_tail.last()) {
-                        (Some(first), Some(last)) => {
-                            Error::Delta(DeltaError::versions_not_contiguous(
-                                log_tail.iter().map(|file| file.version),
-                                first.version,
-                                last.version,
-                                version.or(max_catalog_version).unwrap_or(last.version),
-                                Some(Box::new(error)),
-                            ))
-                        }
-                        _ => Error::Kernel(error),
-                    }
+                    Error::Delta(DeltaError::versions_not_contiguous(
+                        log_tail.iter().map(|file| file.version),
+                        first.version,
+                        last.version,
+                        version.or(max_catalog_version).unwrap_or(last.version),
+                        Some(Box::new(error)),
+                    ))
+                } else {
+                    Error::Kernel(error)
                 }
-                _ => Error::Kernel(error),
             },
         )
     }
@@ -856,11 +854,7 @@ pub(super) mod tests {
             }),
         ];
 
-        let commit0_data = commit0
-            .iter()
-            .map(ToString::to_string)
-            .collect_vec()
-            .join("\n");
+        let commit0_data = commit0.iter().join("\n");
 
         let path = Path::from("_delta_log/00000000000000000000.json");
         store.put(&path, commit0_data.into()).await?;
@@ -908,8 +902,6 @@ pub(super) mod tests {
         });
         let commit0_data = [json!({"protocol": protocol}), json!({"metaData": metadata})]
             .iter()
-            .map(ToString::to_string)
-            .collect_vec()
             .join("\n");
         store
             .put(
@@ -1852,47 +1844,43 @@ pub(super) mod tests {
             let result = Snapshot::builder_from(source.clone()).build(engine.as_ref());
             // Then: preserve the source snapshot and require a catalog bound after re-upgrade.
             assert_eq!(source.log_segment().listed, source_files);
-            match refresh {
-                DowngradeRefresh::Upgrade => {
-                    assert!(matches!(
-                        result,
-                        Err(Error::Kernel(KernelError::MaxCatalogVersion(_)))
-                    ));
+            if refresh == DowngradeRefresh::Upgrade {
+                assert!(matches!(
+                    result,
+                    Err(Error::Kernel(KernelError::MaxCatalogVersion(_)))
+                ));
+            } else {
+                let updated = result?;
+                assert_eq!(
+                    updated.version(),
+                    downgrade_version + u64::from(refresh == DowngradeRefresh::FilesystemSuccessor)
+                );
+                assert!(!updated.table_configuration().is_catalog_managed());
+                if refresh == DowngradeRefresh::Published {
+                    assert!(Arc::ptr_eq(&updated, &source));
+                    assert!(!reporter.events().iter().any(|event| matches!(
+                        event,
+                        MetricEvent::StorageReadCompleted(_)
+                            | MetricEvent::JsonReadCompleted(_)
+                            | MetricEvent::ParquetReadCompleted(_)
+                    )));
                 }
-                _ => {
-                    let updated = result?;
+                if matches!(
+                    refresh,
+                    DowngradeRefresh::EarlierCheckpoint | DowngradeRefresh::TerminalCheckpoint
+                ) {
                     assert_eq!(
-                        updated.version(),
-                        downgrade_version
-                            + u64::from(refresh == DowngradeRefresh::FilesystemSuccessor)
+                        updated.log_segment().checkpoint_version,
+                        Some(
+                            downgrade_version
+                                - u64::from(refresh == DowngradeRefresh::EarlierCheckpoint)
+                        )
                     );
-                    assert!(!updated.table_configuration().is_catalog_managed());
-                    if refresh == DowngradeRefresh::Published {
-                        assert!(Arc::ptr_eq(&updated, &source));
-                        assert!(!reporter.events().iter().any(|event| matches!(
-                            event,
-                            MetricEvent::StorageReadCompleted(_)
-                                | MetricEvent::JsonReadCompleted(_)
-                                | MetricEvent::ParquetReadCompleted(_)
-                        )));
-                    }
-                    if matches!(
-                        refresh,
-                        DowngradeRefresh::EarlierCheckpoint | DowngradeRefresh::TerminalCheckpoint
-                    ) {
-                        assert_eq!(
-                            updated.log_segment().checkpoint_version,
-                            Some(
-                                downgrade_version
-                                    - u64::from(refresh == DowngradeRefresh::EarlierCheckpoint)
-                            )
-                        );
-                    }
-                    let rebuilt = Snapshot::builder_for(&table_root)
-                        .with_snapshot_hint(updated.to_snapshot_hint()?)
-                        .build(engine.as_ref())?;
-                    assert_eq!(rebuilt.log_segment().listed, updated.log_segment().listed);
                 }
+                let rebuilt = Snapshot::builder_for(&table_root)
+                    .with_snapshot_hint(updated.to_snapshot_hint()?)
+                    .build(engine.as_ref())?;
+                assert_eq!(rebuilt.log_segment().listed, updated.log_segment().listed);
             }
             assert_eq!(
                 reporter

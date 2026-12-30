@@ -1318,8 +1318,7 @@ pub(crate) fn build_engine_from_store(
 
     let engine: Arc<dyn Engine> = match executor {
         EngineExecutor::Background => {
-            let builder = apply_io_config(DefaultEngineBuilder::new(store), &io_config);
-            Arc::new(builder.build())
+            Arc::new(apply_io_config(DefaultEngineBuilder::new(store), &io_config).build())
         }
         EngineExecutor::OwnedMultiThread(config) => {
             let executor = TokioMultiThreadExecutor::new_owned_runtime(
@@ -2033,12 +2032,11 @@ fn string_slice_next_impl(
     engine_visitor: extern "C" fn(engine_context: NullableCvoid, slice: KernelStringSlice),
 ) -> bool {
     let data = unsafe { data.as_mut() };
-    if let Some(data) = data.next() {
-        (engine_visitor)(engine_context, kernel_string_slice!(data));
-        true
-    } else {
-        false
-    }
+    let Some(data) = data.next() else {
+        return false;
+    };
+    (engine_visitor)(engine_context, kernel_string_slice!(data));
+    true
 }
 
 /// # Safety
@@ -2113,6 +2111,7 @@ mod tests {
     use delta_kernel::schema::schema_ref;
     use delta_kernel_default_engine::DefaultEngineBuilder;
     use delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
+    use itertools::Itertools;
     use rstest::rstest;
     use serde_json::Value;
     use test_utils::table_builder::{LogState, TestTableBuilder};
@@ -2223,10 +2222,8 @@ mod tests {
 
     #[test]
     fn snapshot_builder_log_tail_rejects_null_nonempty_pointer() {
-        let engine = engine_to_handle(
-            Arc::new(DefaultEngineBuilder::new(Arc::new(InMemory::new())).build()),
-            TEST_ERROR_ALLOCATORS,
-        );
+        let engine = Arc::new(DefaultEngineBuilder::new(Arc::new(InMemory::new())).build());
+        let engine = engine_to_handle(engine, TEST_ERROR_ALLOCATORS);
         let table_root = "memory:///test_table/";
         let builder = unsafe {
             ok_or_panic(get_snapshot_builder(
@@ -2251,8 +2248,7 @@ mod tests {
 
     #[test]
     fn bool_slice() {
-        let bools = vec![true, false, true];
-        let bool_slice = KernelBoolSlice::from(bools);
+        let bool_slice = KernelBoolSlice::from(vec![true, false, true]);
         unsafe {
             free_bool_slice(bool_slice);
         }
@@ -2276,10 +2272,8 @@ mod tests {
             actions_to_string(vec![TestAction::Metadata]),
         )
         .await?;
-        let engine = engine_to_handle(
-            Arc::new(DefaultEngineBuilder::new(storage.clone()).build()),
-            TEST_ERROR_ALLOCATORS,
-        );
+        let engine = Arc::new(DefaultEngineBuilder::new(storage.clone()).build());
+        let engine = engine_to_handle(engine, TEST_ERROR_ALLOCATORS);
         let snap = unsafe { build_snapshot(kernel_string_slice!(path), engine.shallow_copy()) };
         Ok((storage, engine, snap))
     }
@@ -2301,10 +2295,8 @@ mod tests {
             actions_to_string_catalog_managed(vec![TestAction::Metadata]),
         )
         .await?;
-        let engine = engine_to_handle(
-            Arc::new(DefaultEngineBuilder::new(storage.clone()).build()),
-            TEST_ERROR_ALLOCATORS,
-        );
+        let engine = Arc::new(DefaultEngineBuilder::new(storage.clone()).build());
+        let engine = engine_to_handle(engine, TEST_ERROR_ALLOCATORS);
         let snap = unsafe {
             let ptr = ok_or_panic(get_snapshot_builder(
                 kernel_string_slice!(path),
@@ -2469,8 +2461,7 @@ mod tests {
                 kernel_string_slice!(table_root),
                 engine.shallow_copy(),
             ));
-            let ptr = snapshot_builder_with_version(ptr, 1);
-            snapshot_builder_build(ptr)
+            snapshot_builder_build(snapshot_builder_with_version(ptr, 1))
         };
         assert_extern_result_error_with_message(
             snapshot_at_non_existent_version,
@@ -2715,10 +2706,8 @@ mod tests {
                     .put(&checkpoint_path, "x".to_string().into())
                     .await
                     .unwrap();
-                engine_to_handle(
-                    Arc::new(DefaultEngineBuilder::new(storage).build()),
-                    TEST_ERROR_ALLOCATORS,
-                )
+                let engine = Arc::new(DefaultEngineBuilder::new(storage).build());
+                engine_to_handle(engine, TEST_ERROR_ALLOCATORS)
             }
             EarliestCommitTableSetupScenario::NoCommits => get_default_engine(table_root),
         }
@@ -3071,9 +3060,8 @@ mod tests {
             seed_v1_table(storage.as_ref(), table_root, num_add_actions).await?;
         }
 
-        let executor = Arc::new(TokioMultiThreadExecutor::new(
-            tokio::runtime::Handle::current(),
-        ));
+        let handle = tokio::runtime::Handle::current();
+        let executor = Arc::new(TokioMultiThreadExecutor::new(handle));
         let engine = engine_to_handle(
             Arc::new(
                 DefaultEngineBuilder::new(storage.clone())
@@ -3369,11 +3357,8 @@ mod tests {
                 engine.shallow_copy(),
                 None,
             )) {
-                FfiCheckpointWriteResult::Written(snap) => {
-                    free_snapshot(snap);
-                    true
-                }
-                FfiCheckpointWriteResult::AlreadyExists(snap) => {
+                FfiCheckpointWriteResult::Written(snap)
+                | FfiCheckpointWriteResult::AlreadyExists(snap) => {
                     free_snapshot(snap);
                     true
                 }
@@ -3480,7 +3465,6 @@ mod tests {
         let protocol_and_metadata = METADATA
             .lines()
             .skip(1) // skip commitInfo
-            .collect::<Vec<_>>()
             .join("\n");
 
         {
@@ -3585,8 +3569,7 @@ mod tests {
                 kernel_string_slice!(table_root),
                 engine.shallow_copy(),
             ));
-            let ptr = snapshot_builder_with_version(ptr, 1);
-            snapshot_builder_build(ptr)
+            snapshot_builder_build(snapshot_builder_with_version(ptr, 1))
         };
         assert!(snapshot_at_non_existent_version.is_err());
 
@@ -3688,10 +3671,8 @@ mod tests {
         };
         add_commit(table_root, storage.as_ref(), 0, actions).await?;
         add_commit(table_root, storage.as_ref(), 1, "{}".into()).await?;
-        let engine = engine_to_handle(
-            Arc::new(DefaultEngineBuilder::new(storage).build()),
-            TEST_ERROR_ALLOCATORS,
-        );
+        let engine = Arc::new(DefaultEngineBuilder::new(storage).build());
+        let engine = engine_to_handle(engine, TEST_ERROR_ALLOCATORS);
 
         let result = unsafe {
             let builder = ok_or_panic(get_snapshot_builder(
@@ -3823,8 +3804,7 @@ mod tests {
                 snapshot_at_v2.shallow_copy(),
                 engine.shallow_copy(),
             ));
-            let ptr = snapshot_builder_with_version(ptr, 1);
-            snapshot_builder_build(ptr)
+            snapshot_builder_build(snapshot_builder_with_version(ptr, 1))
         };
         assert_extern_result_error_with_message(
             result,
@@ -3934,10 +3914,8 @@ mod tests {
             actions_to_string(vec![TestAction::Add("file1.parquet".into())]),
         )
         .await?;
-        let engine = engine_to_handle(
-            Arc::new(DefaultEngineBuilder::new(storage).build()),
-            TEST_ERROR_ALLOCATORS,
-        );
+        let engine = Arc::new(DefaultEngineBuilder::new(storage).build());
+        let engine = engine_to_handle(engine, TEST_ERROR_ALLOCATORS);
 
         let snapshot_at_v1 = unsafe {
             let ptr = ok_or_panic(get_snapshot_builder(
@@ -4062,10 +4040,8 @@ mod tests {
     #[tokio::test]
     async fn test_builder_with_nonexistent_path_returns_error() -> KernelResult<()> {
         let storage = Arc::new(InMemory::new());
-        let engine = engine_to_handle(
-            Arc::new(DefaultEngineBuilder::new(storage).build()),
-            TEST_ERROR_ALLOCATORS,
-        );
+        let engine = Arc::new(DefaultEngineBuilder::new(storage).build());
+        let engine = engine_to_handle(engine, TEST_ERROR_ALLOCATORS);
 
         let result = unsafe {
             let invalid_path = "not a valid url!";
@@ -4123,10 +4099,8 @@ mod tests {
     ) {
         // GIVEN a table root with no Delta log
         let path = "memory:///";
-        let engine = engine_to_handle(
-            Arc::new(DefaultEngineBuilder::new(Arc::new(InMemory::new())).build()),
-            TEST_ERROR_ALLOCATORS,
-        );
+        let engine = Arc::new(DefaultEngineBuilder::new(Arc::new(InMemory::new())).build());
+        let engine = engine_to_handle(engine, TEST_ERROR_ALLOCATORS);
 
         // WHEN building, optionally at a version and with a checkpoint search window
         let result = unsafe {
@@ -4172,8 +4146,7 @@ mod tests {
                 kernel_string_slice!(path),
                 engine.shallow_copy(),
             ));
-            let ptr = snapshot_builder_with_version(ptr, 99);
-            snapshot_builder_build(ptr)
+            snapshot_builder_build(snapshot_builder_with_version(ptr, 99))
         };
         assert_extern_result_error_with_message(
             result,

@@ -80,11 +80,7 @@ async fn insert_rows(
             vec![Arc::new(Int32Array::from(vec![val]))],
         )
         .await?;
-        let committed = result.unwrap_committed();
-        snap = committed
-            .post_commit_snapshot()
-            .expect("post-commit snapshot")
-            .clone();
+        snap = result.unwrap_post_commit_snapshot();
     }
     Ok(())
 }

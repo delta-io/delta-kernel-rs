@@ -1,0 +1,7 @@
+id: option-or-true
+valid:
+  - 'match opt { Some(v) => v.check()?, None => true }'
+  - 'match opt { Some(v) => v.check(), None => false }'
+invalid:
+  - 'match opt { Some(v) => v.check(), None => true }'
+  - 'match self.mask { Some(v) => v.get(i).copied().unwrap_or(true), None => true, }'

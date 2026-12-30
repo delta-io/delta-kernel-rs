@@ -598,11 +598,8 @@ impl FfiCommitFilesIterator {
         files: CommitFileIter,
         engine: Arc<dyn ExternEngine>,
     ) -> Handle<SharedCommitFilesIterator> {
-        Arc::new(Self {
-            data: Mutex::new(files),
-            engine,
-        })
-        .into()
+        let data = Mutex::new(files);
+        Arc::new(Self { data, engine }).into()
     }
 
     fn next_file(&self) -> KernelResult<Option<ParsedLogPath>> {
@@ -724,10 +721,8 @@ mod tests {
             .unwrap();
         }
         let engine = DefaultEngineBuilder::new(storage.clone()).build();
-        (
-            engine_to_handle(Arc::new(engine), TEST_ERROR_ALLOCATORS),
-            table_root,
-        )
+        let handle = engine_to_handle(Arc::new(engine), TEST_ERROR_ALLOCATORS);
+        (handle, table_root)
     }
 
     /// Build a `[start_version, end_version]` commit range handle via the FFI builder API.
@@ -993,10 +988,8 @@ mod tests {
             .await
             .unwrap();
         }
-        let engine = engine_to_handle(
-            Arc::new(DefaultEngineBuilder::new(storage).build()),
-            TEST_ERROR_ALLOCATORS,
-        );
+        let engine = Arc::new(DefaultEngineBuilder::new(storage).build());
+        let engine = engine_to_handle(engine, TEST_ERROR_ALLOCATORS);
 
         let builder = unsafe {
             ok_or_panic(commit_range_builder_for(
@@ -1225,12 +1218,9 @@ mod tests {
         let files = unsafe { &mut *(ctx.unwrap().as_ptr() as *mut Vec<CollectedCommitFile>) };
         let commit_file = unsafe { &*commit_file };
         let location = unsafe { String::try_from_slice(commit_file.file.location()) }.unwrap();
-        files.push((
-            commit_file.version,
-            location,
-            commit_file.file.last_modified(),
-            commit_file.file.size(),
-        ));
+        let last_modified = commit_file.file.last_modified();
+        let size = commit_file.file.size();
+        files.push((commit_file.version, location, last_modified, size));
     }
 
     struct ListingDropMarker(Arc<AtomicBool>);
@@ -1297,10 +1287,8 @@ mod tests {
             dropped: dropped.clone(),
         });
         let base = Arc::new(DefaultEngineBuilder::new(Arc::new(InMemory::new())).build());
-        let engine = engine_to_handle(
-            Arc::new(DelegatingEngine::new(base).with_storage_handler(storage)),
-            TEST_ERROR_ALLOCATORS,
-        );
+        let engine = Arc::new(DelegatingEngine::new(base).with_storage_handler(storage));
+        let engine = engine_to_handle(engine, TEST_ERROR_ALLOCATORS);
         let table_root = "memory:///test_table/";
         let builder = unsafe {
             ok_or_panic(commit_range_builder_for(
@@ -1349,10 +1337,8 @@ mod tests {
     #[test]
     fn single_pass_ffi_listing_rejects_default_validation_and_consumes_builder() {
         // GIVEN: a builder with its default validation enabled.
-        let engine = engine_to_handle(
-            Arc::new(DefaultEngineBuilder::new(Arc::new(InMemory::new())).build()),
-            TEST_ERROR_ALLOCATORS,
-        );
+        let engine = Arc::new(DefaultEngineBuilder::new(Arc::new(InMemory::new())).build());
+        let engine = engine_to_handle(engine, TEST_ERROR_ALLOCATORS);
         let engine_ref = unsafe { engine.clone_as_arc() };
         let initial_refs = Arc::strong_count(&engine_ref);
         let table_root = "memory:///test_table/";

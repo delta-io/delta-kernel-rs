@@ -274,8 +274,7 @@ fn validate_and_get_physical_index(
         )));
     }
 
-    let physical_idx = run_array.run_ends().get_physical_index(row_index);
-    Ok(physical_idx)
+    Ok(run_array.run_ends().get_physical_index(row_index))
 }
 
 /// Implement GetData for RunArray directly, so we can return it as a trait object
@@ -568,10 +567,8 @@ mod tests {
         builder.append_value([Some("a")]);
         let list: ListArray = builder.finish();
 
-        assert_result_error_with_message(
-            list.get_struct_list(row, "arr"),
-            "list values are not structs",
-        );
+        let result = list.get_struct_list(row, "arr");
+        assert_result_error_with_message(result, "list values are not structs");
     }
 
     #[test]

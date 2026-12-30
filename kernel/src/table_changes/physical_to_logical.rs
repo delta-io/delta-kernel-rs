@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use super::scan_file::{CdfScanFile, CdfScanFileType};
 use super::{CHANGE_TYPE_COL_NAME, COMMIT_TIMESTAMP_COL_NAME, COMMIT_VERSION_COL_NAME};
 use crate::expressions::Scalar;
@@ -92,33 +90,21 @@ pub(crate) fn get_cdf_transform_expr(
     state_info: &StateInfo,
     physical_schema: &StructType,
 ) -> KernelResult<Option<ExpressionRef>> {
-    let mut partition_values = HashMap::new();
-
-    // Get the transform spec from StateInfo (if present)
-    let empty_spec = Vec::new();
-    let transform_spec = state_info
+    let Some(transform_spec) = state_info
         .transform_spec
-        .as_ref()
-        .map(|ts| ts.as_ref())
-        .unwrap_or(&empty_spec);
-
-    // Return None for an empty transform spec to avoid unnecessary expression evaluation.
-    if transform_spec.is_empty() {
+        .as_deref()
+        .filter(|spec| !spec.is_empty())
+    else {
         return Ok(None);
-    }
+    };
 
-    // Handle regular partition values using parse_partition_values
-    let parsed_values = parse_partition_values(
+    let mut partition_values = parse_partition_values(
         &state_info.logical_schema,
         transform_spec,
         &scan_file.partition_values,
         state_info.column_mapping_mode,
     )?;
-    partition_values.extend(parsed_values);
-
-    // Handle CDF metadata columns
-    let cdf_values = get_cdf_columns(&state_info.logical_schema, scan_file)?;
-    partition_values.extend(cdf_values);
+    partition_values.extend(get_cdf_columns(&state_info.logical_schema, scan_file)?);
 
     get_transform_expr(
         transform_spec,

@@ -419,16 +419,14 @@ mod tests {
             })
             .collect();
         let mut uniqueness_validator = FileActionUniquenessValidator::default();
-        assert_result_error_with_message(
-            StagedDataValidator::for_dv_updates(
-                std::iter::empty(),
-                RowTrackingEnablement::Disabled,
-                Some(&mut uniqueness_validator),
-            )
-            .expect("DV validator should use the intermediate DV schema")
-            .validate_selected_rows(&batches),
-            field,
-        );
+        let result = StagedDataValidator::for_dv_updates(
+            std::iter::empty(),
+            RowTrackingEnablement::Disabled,
+            Some(&mut uniqueness_validator),
+        )
+        .expect("DV validator should use the intermediate DV schema")
+        .validate_selected_rows(&batches);
+        assert_result_error_with_message(result, field);
     }
 
     #[rstest]

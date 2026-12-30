@@ -10,6 +10,8 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use delta_kernel_derive::internal_api;
+#[cfg(test)]
+use itertools::Itertools;
 use tracing::{debug, error, info, instrument, trace, warn};
 use url::Url;
 
@@ -761,11 +763,10 @@ impl Snapshot {
 
         // A delta advances an at-version CRC. Without a delta, or with a stale base,
         // the base CRC is carried forward unadvanced.
-        let new_crc = match (self.crc_at_version(), crc_delta) {
-            (Some(base), Some(delta)) => {
-                Some(Arc::new(base.as_ref().clone().apply(delta, new_version)))
-            }
-            _ => self.base_crc().cloned(),
+        let new_crc = if let (Some(base), Some(delta)) = (self.crc_at_version(), crc_delta) {
+            Some(Arc::new(base.as_ref().clone().apply(delta, new_version)))
+        } else {
+            self.base_crc().cloned()
         };
 
         let new_crc = Self::validate_configuration_and_crc(
@@ -1934,8 +1935,7 @@ impl Snapshot {
         // tail commits (a held base is always at or above the checkpoint, so a tail exists).
         if let Some(base) = self.base_crc() {
             record_root("stale_crc", ChecksumWriteResolutionMode::Incremental);
-            let crc = log_segment.build_crc_from_base(engine, base)?;
-            return Ok(Arc::new(crc));
+            return Ok(Arc::new(log_segment.build_crc_from_base(engine, base)?));
         }
 
         // Case 3: no CRC, but a checkpoint to root at.
@@ -2163,10 +2163,8 @@ impl Snapshot {
 
         // Freeze duration before hint publication. ReportGeneratorLayer waits for the final API
         // result, so hint and snapshot errors retain the checkpoint data duration.
-        span.record(
-            "duration_ns",
-            u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
-        );
+        let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        span.record("duration_ns", elapsed_ns);
         // TODO(#3828): Report separate outcome and duration metrics for `_last_checkpoint`
         // publication.
         writer.finalize(engine, &info.last_checkpoint_stats)?;
@@ -2367,11 +2365,7 @@ async fn commit(
     version: Version,
     commit: Vec<serde_json::Value>,
 ) {
-    let commit_data = commit
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<String>>()
-        .join("\n");
+    let commit_data = commit.iter().join("\n");
     test_utils::add_commit(table_root, store, version, commit_data)
         .await
         .unwrap();
@@ -3256,8 +3250,7 @@ mod tests {
             size_in_bytes: Some(21857),
             ..Default::default()
         };
-        let data = checkpoint.to_json_bytes();
-        (data, checkpoint)
+        (checkpoint.to_json_bytes(), checkpoint)
     }
 
     fn valid_last_checkpoint_with_tags() -> (Vec<u8>, LastCheckpointHint) {
@@ -3278,8 +3271,7 @@ mod tests {
             ..base_checkpoint
         };
 
-        let data = checkpoint.to_json_bytes();
-        (data, checkpoint)
+        (checkpoint.to_json_bytes(), checkpoint)
     }
 
     #[tokio::test]
@@ -3806,10 +3798,8 @@ mod tests {
             .map(|json| json.to_string())
             .collect::<Vec<_>>()
             .into();
-        let parsed = handler.parse_json(
-            string_array_to_engine_data(json_strings),
-            crate::actions::get_commit_schema().clone(),
-        )?;
+        let data = string_array_to_engine_data(json_strings);
+        let parsed = handler.parse_json(data, crate::actions::get_commit_schema().clone())?;
         let checkpoint = ArrowEngineData::try_from_engine_data(parsed)?;
         let checkpoint: RecordBatch = checkpoint.into();
 
@@ -4190,8 +4180,7 @@ mod tests {
         use crate::transaction::create_table::create_table;
         use crate::transaction::data_layout::DataLayout;
 
-        let storage = Arc::new(InMemory::new());
-        let engine = SyncEngine::new_with_store(storage);
+        let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
         let schema = schema_ref! {
             nullable "id": INTEGER,
             nullable "region": STRING,
@@ -4325,8 +4314,7 @@ mod tests {
     #[test]
     fn estimated_owned_heap_size_reflects_schema_string() {
         fn snap_with_schema(schema: SchemaRef) -> SnapshotRef {
-            let store = Arc::new(InMemory::new());
-            let engine = SyncEngine::new_with_store(store);
+            let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
             create_table("memory:///", schema, "test", true)
                 .build(&engine)
                 .unwrap()

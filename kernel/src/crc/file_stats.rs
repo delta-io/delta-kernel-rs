@@ -343,10 +343,9 @@ impl RowVisitor for FileStatsVisitor<'_, '_> {
             ))
         );
         for i in 0..row_count {
-            let selected = match self.selection_vector {
-                Some(sv) => sv.get(self.offset + i).copied().unwrap_or(true),
-                None => true,
-            };
+            let selected = self
+                .selection_vector
+                .is_none_or(|sv| sv.get(self.offset + i).copied().unwrap_or(true));
             if selected {
                 let size: i64 = getters[0].get(i, "size")?;
                 self.count += 1;

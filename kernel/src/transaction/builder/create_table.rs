@@ -202,11 +202,7 @@ impl ValidatedTableProperties {
         match value.parse::<ColumnMappingMode>() {
             Ok(mode) if allowed.contains(&mode) => Ok(()),
             _ => {
-                let allowed = allowed
-                    .iter()
-                    .map(|mode| format!("'{mode}'"))
-                    .collect::<Vec<_>>()
-                    .join(" or ");
+                let allowed = allowed.iter().map(|mode| format!("'{mode}'")).join(" or ");
                 Err(KernelError::generic(format!(
                     "{feature_name} requires '{COLUMN_MAPPING_MODE}' to be {allowed}, got \
                      '{value}'"
@@ -1563,16 +1559,13 @@ mod tests {
         let tempdir = tempfile::tempdir()?;
         let table_path = tempdir.path().join("table");
         std::fs::create_dir(&table_path)?;
-        let error = CreateTableTransactionBuilder::new(
-            table_path.to_string_lossy(),
-            test_schema(),
-            "test-engine",
-            true,
-        )
-        .with_data_layout(DataLayout::clustered(["id"]))
-        .with_domain_metadata("delta.clustering", "{}")
-        .build(&SyncEngine::new())
-        .unwrap_err();
+        let path = table_path.to_string_lossy();
+        let schema = test_schema();
+        let error = CreateTableTransactionBuilder::new(path, schema, "test-engine", true)
+            .with_data_layout(DataLayout::clustered(["id"]))
+            .with_domain_metadata("delta.clustering", "{}")
+            .build(&SyncEngine::new())
+            .unwrap_err();
 
         assert!(error.to_string().contains("system controlled"), "{error}");
         Ok(())
@@ -1644,13 +1637,9 @@ mod tests {
             (field_with_generation_expression("event_year", DataType::INTEGER, "YEAR(event_time)")),
         };
 
-        let result = CreateTableTransactionBuilder::new(
-            table_path.to_string_lossy(),
-            schema,
-            "test-engine",
-            true,
-        )
-        .build(&SyncEngine::new());
+        let path = table_path.to_string_lossy();
+        let result = CreateTableTransactionBuilder::new(path, schema, "test-engine", true)
+            .build(&SyncEngine::new());
 
         let is_unsupported = matches!(&result, Err(Error::Kernel(KernelError::Unsupported(_))));
         assert!(is_unsupported);
@@ -1902,19 +1891,17 @@ mod tests {
 
     #[test]
     fn test_create_rejects_conflicting_feature_signal_spellings_within_one_call() {
-        assert_result_error_with_message(
-            validate_extract_table_features_and_properties(vec![vec![
-                (
-                    "DELTA.FEATURE.DELETIONVECTORS".to_string(),
-                    "supported".to_string(),
-                ),
-                (
-                    "delta.feature.deletionVectors".to_string(),
-                    "supported".to_string(),
-                ),
-            ]]),
-            "Conflicting spellings of feature signal",
-        );
+        let result = validate_extract_table_features_and_properties(vec![vec![
+            (
+                "DELTA.FEATURE.DELETIONVECTORS".to_string(),
+                "supported".to_string(),
+            ),
+            (
+                "delta.feature.deletionVectors".to_string(),
+                "supported".to_string(),
+            ),
+        ]]);
+        assert_result_error_with_message(result, "Conflicting spellings of feature signal");
     }
 
     #[rstest]
@@ -1933,10 +1920,8 @@ mod tests {
         #[case] value: &str,
         #[case] expected: &str,
     ) {
-        assert_result_error_with_message(
-            validate_properties(HashMap::from([(key.to_string(), value.to_string())])),
-            expected,
-        );
+        let result = validate_properties(HashMap::from([(key.to_string(), value.to_string())]));
+        assert_result_error_with_message(result, expected);
     }
 
     #[test]
@@ -2807,6 +2792,12 @@ mod tests {
         )
     }
 
+    fn iceberg_properties(feature: &str, extra: &[(&str, &str)]) -> HashMap<String, String> {
+        let mut properties = HashMap::from([(feature.to_string(), "true".to_string())]);
+        properties.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        properties
+    }
+
     /// V3 create-table flow with the same schema for minimum and maximum feature sets.
     /// Validates selected features, CM id assignments, and nested-id JSON contents.
     #[rstest]
@@ -2842,11 +2833,7 @@ mod tests {
         #[case] expected_features: &[TableFeature],
     ) {
         let schema = build_iceberg_compat_test_schema();
-        let mut props: HashMap<String, String> =
-            HashMap::from([(ENABLE_ICEBERG_COMPAT_V3.to_string(), "true".to_string())]);
-        for (k, v) in extra_props {
-            props.insert(k.to_string(), v.to_string());
-        }
+        let props = iceberg_properties(ENABLE_ICEBERG_COMPAT_V3, extra_props);
         let mut validated = validate_properties(props).unwrap();
 
         // === V3 dependency defaults ===
@@ -2996,13 +2983,8 @@ mod tests {
         #[case] expected_parameters: &[(&str, &str)],
     ) {
         // GIVEN: V3 is enabled with an incompatible dependency property.
-        let mut properties: HashMap<String, String> =
-            HashMap::from([(ENABLE_ICEBERG_COMPAT_V3.to_string(), "true".to_string())]);
-        for (k, v) in extra_props {
-            properties.insert(k.to_string(), v.to_string());
-        }
         let mut validated = ValidatedTableProperties {
-            properties,
+            properties: iceberg_properties(ENABLE_ICEBERG_COMPAT_V3, extra_props),
             reader_features: Vec::new(),
             writer_features: Vec::new(),
         };
@@ -3175,13 +3157,8 @@ mod tests {
         #[case] extra_props: &[(&str, &str)],
         #[case] expected_cm: Option<&str>,
     ) {
-        let mut properties: HashMap<String, String> =
-            HashMap::from([(ENABLE_ICEBERG_COMPAT_V2.to_string(), "true".to_string())]);
-        for (k, v) in extra_props {
-            properties.insert(k.to_string(), v.to_string());
-        }
         let mut validated = ValidatedTableProperties {
-            properties,
+            properties: iceberg_properties(ENABLE_ICEBERG_COMPAT_V2, extra_props),
             reader_features: Vec::new(),
             writer_features: Vec::new(),
         };
@@ -3255,13 +3232,8 @@ mod tests {
         #[case] expected_parameters: &[(&str, &str)],
     ) {
         // GIVEN: V2 is enabled with an incompatible dependency property.
-        let mut properties: HashMap<String, String> =
-            HashMap::from([(ENABLE_ICEBERG_COMPAT_V2.to_string(), "true".to_string())]);
-        for (k, v) in extra_props {
-            properties.insert(k.to_string(), v.to_string());
-        }
         let mut validated = ValidatedTableProperties {
-            properties,
+            properties: iceberg_properties(ENABLE_ICEBERG_COMPAT_V2, extra_props),
             reader_features: Vec::new(),
             writer_features: Vec::new(),
         };
@@ -3296,14 +3268,10 @@ mod tests {
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let table_path = tempdir.path().join("table");
         std::fs::create_dir(&table_path).map_err(KernelError::from)?;
-        CreateTableTransactionBuilder::new(
-            table_path.to_string_lossy(),
-            schema,
-            "test-engine",
-            true,
-        )
-        .with_table_properties(properties.iter().copied())
-        .build(&SyncEngine::new())
+        let path = table_path.to_string_lossy();
+        CreateTableTransactionBuilder::new(path, schema, "test-engine", true)
+            .with_table_properties(properties.iter().copied())
+            .build(&SyncEngine::new())
     }
 
     #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -3451,10 +3419,8 @@ mod tests {
         #[case] properties: &[(&str, &str)],
         #[case] expected_substring: &str,
     ) {
-        assert_result_error_with_message(
-            build_create_table_txn(schema, properties),
-            expected_substring,
-        );
+        let result = build_create_table_txn(schema, properties);
+        assert_result_error_with_message(result, expected_substring);
     }
 
     #[cfg(feature = "adaptive-metadata-in-dev")]

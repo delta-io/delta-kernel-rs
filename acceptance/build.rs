@@ -137,8 +137,7 @@ fn build_agent() -> Agent {
 /// Downloads from the preview release matching [`ACCEPTANCE_WORKLOADS_RELEASE`].
 /// Extracts to `acceptance/workloads/`.
 fn extract_acceptance_workloads() {
-    let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
-    let dir = PathBuf::from(manifest_dir);
+    let dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));
 
     let output_dir = dir.join("workloads");
 

@@ -192,8 +192,7 @@ mod tests {
             )
             .unwrap();
 
-        let engine_data = result.next().unwrap().unwrap();
-        let batch = ArrowEngineData::try_from_engine_data(engine_data).unwrap();
+        let batch = ArrowEngineData::try_from_engine_data(result.next().unwrap().unwrap()).unwrap();
         let record_batch = batch.record_batch();
 
         assert_eq!(record_batch.num_rows(), 3);
@@ -385,8 +384,7 @@ mod tests {
             )
             .unwrap();
 
-        let engine_data = result.next().unwrap().unwrap();
-        let batch = ArrowEngineData::try_from_engine_data(engine_data).unwrap();
+        let batch = ArrowEngineData::try_from_engine_data(result.next().unwrap().unwrap()).unwrap();
         let record_batch = batch.record_batch();
 
         assert_eq!(record_batch.num_rows(), 9);

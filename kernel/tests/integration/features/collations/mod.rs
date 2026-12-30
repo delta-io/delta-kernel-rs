@@ -17,6 +17,7 @@ use delta_kernel::schema::{
 };
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::{Snapshot, SnapshotRef};
+use itertools::Itertools;
 use serde_json::{Value, json};
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::TaskExecutor;
@@ -131,10 +132,9 @@ fn generated_table(nested: bool, collated_fields: &[&str]) -> CollationTable {
         files: files
             .into_iter()
             .map(|(batch, bounds)| {
-                (
-                    batch,
-                    (!collated_fields.is_empty()).then_some(CollationStats { identifier, bounds }),
-                )
+                let stats =
+                    (!collated_fields.is_empty()).then_some(CollationStats { identifier, bounds });
+                (batch, stats)
             })
             .collect(),
     }
@@ -152,10 +152,7 @@ type Row = (i32, &'static str, &'static str, &'static str, &'static str);
 
 fn nested_batch(rows: &[Row]) -> RecordBatch {
     let strings = |extract: fn(&Row) -> &'static str| {
-        rows.iter()
-            .map(extract)
-            .collect::<Vec<_>>()
-            .into_arrow_array()
+        rows.iter().map(extract).collect_vec().into_arrow_array()
     };
     let name = generate_batch(vec![
         ("first", strings(|row| row.1)),

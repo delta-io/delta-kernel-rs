@@ -87,8 +87,7 @@ fn snapshot_at(engine: &SyncEngine, version: Version) -> Arc<Snapshot> {
 }
 
 fn scan_paths(engine: &SyncEngine, snapshot: Arc<Snapshot>) -> Vec<String> {
-    let scan = snapshot.scan_builder().build().unwrap();
-    get_files_for_scan(scan, engine)
+    get_files_for_scan(snapshot.scan_builder().build().unwrap(), engine)
         .unwrap()
         .into_iter()
         .sorted()
@@ -153,10 +152,8 @@ fn scan_of_partitioned_table_with_checkpoint_action_is_unsupported() {
         .scan_builder()
         .build()
         .unwrap();
-    assert_result_error_with_message(
-        scan.scan_metadata(&engine).map(|_| ()),
-        r#"partition columns: ["id"]"#,
-    );
+    let result = scan.scan_metadata(&engine).map(|_| ());
+    assert_result_error_with_message(result, r#"partition columns: ["id"]"#);
 }
 
 #[cfg(feature = "declarative-plans")]

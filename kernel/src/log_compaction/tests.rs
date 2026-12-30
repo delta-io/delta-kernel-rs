@@ -86,8 +86,7 @@ fn test_compaction_actions_schema_access() {
 #[test]
 #[ignore = "log compaction disabled (#2337)"]
 fn test_writer_debug_impl() {
-    let snapshot = create_mock_snapshot();
-    let writer = LogCompactionWriter::try_new(snapshot, 1, 5).unwrap();
+    let writer = LogCompactionWriter::try_new(create_mock_snapshot(), 1, 5).unwrap();
 
     let debug_str = format!("{writer:?}");
     assert!(debug_str.contains("LogCompactionWriter"));
@@ -96,8 +95,7 @@ fn test_writer_debug_impl() {
 #[test]
 #[ignore = "log compaction disabled (#2337)"]
 fn test_compaction_data() {
-    let snapshot = create_mock_snapshot();
-    let mut writer = LogCompactionWriter::try_new(snapshot, 0, 1).unwrap();
+    let mut writer = LogCompactionWriter::try_new(create_mock_snapshot(), 0, 1).unwrap();
     let engine = SyncEngine::new();
 
     let result = writer.compaction_data(&engine);
@@ -144,8 +142,7 @@ fn test_retention_calculator() {
 #[test]
 #[ignore = "log compaction disabled (#2337)"]
 fn test_compaction_data_with_actual_iterator() {
-    let snapshot = create_multi_version_snapshot();
-    let mut writer = LogCompactionWriter::try_new(snapshot, 0, 1).unwrap();
+    let mut writer = LogCompactionWriter::try_new(create_multi_version_snapshot(), 0, 1).unwrap();
     let engine = SyncEngine::new();
 
     let iterator = writer.compaction_data(&engine).unwrap();

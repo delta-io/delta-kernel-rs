@@ -2065,10 +2065,9 @@ fn collation_bounds_resolve_only_to_string_bounds_that_the_stats_schema_holds() 
     let creator = DataSkippingPredicateCreator::new(&partition_columns, &stats_columns)
         .with_collation_bounds(Some(stats.as_ref()));
     let bounds = |column: &ColumnName, collation: &str| {
-        (
-            creator.get_min_stat_with_collation(column, collation),
-            creator.get_max_stat_with_collation(column, collation),
-        )
+        let min = creator.get_min_stat_with_collation(column, collation);
+        let max = creator.get_max_stat_with_collation(column, collation);
+        (min, max)
     };
     let bound = |stat: &str, column: &ColumnName| {
         let path = ColumnName::new(["stats_parsed", COLLATION_STATS, COLLATION, stat]);

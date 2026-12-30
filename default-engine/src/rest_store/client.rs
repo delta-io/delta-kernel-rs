@@ -74,10 +74,8 @@ fn pin_tls_backend(
             // tls_danger_accept_invalid_hostnames(true) is set; otherwise build() fails.
             // This selects its webpki verifier instead of the platform verifier, so load system
             // roots explicitly to keep validating the server's certificate chain.
-            let roots = hostname_bypass_roots(
-                rustls_native_certs::load_native_certs(),
-                opts.ca_path.is_some(),
-            )?;
+            let certs = rustls_native_certs::load_native_certs();
+            let roots = hostname_bypass_roots(certs, opts.ca_path.is_some())?;
             builder = builder.tls_certs_only(roots);
         }
     }

@@ -219,10 +219,8 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     ))));
     let no_executor = DelegatingEngine::new(counted.clone()).without_plan_executor();
     // WHEN: the snapshot knows its checkpoint, executor availability still takes precedence.
-    ::test_utils::assert_result_error_with_message(
-        known_writer.write_declarative_checkpoint(&no_executor),
-        "does not provide a PlanExecutor",
-    );
+    let result = known_writer.write_declarative_checkpoint(&no_executor);
+    ::test_utils::assert_result_error_with_message(result, "does not provide a PlanExecutor");
     let error = known_writer
         .write_declarative_checkpoint(counted.as_ref())
         .unwrap_err();
@@ -302,10 +300,8 @@ fn checkpoint_rejects_v2_output_without_io(
         "This plan requires a V1 checkpoint writer",
     );
     // WHEN: execution needs an executor before format validation.
-    ::test_utils::assert_result_error_with_message(
-        writer.write_declarative_checkpoint(&no_executor),
-        "does not provide a PlanExecutor",
-    );
+    let result = writer.write_declarative_checkpoint(&no_executor);
+    ::test_utils::assert_result_error_with_message(result, "does not provide a PlanExecutor");
     // WHEN: an executor permits format validation without other handlers.
     let plan_only =
         DelegatingEngine::new(no_io).with_plan_executor(engine.require_plan_executor()?);

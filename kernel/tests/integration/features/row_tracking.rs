@@ -829,24 +829,11 @@ async fn test_row_tracking_parallel_transactions_conflict(
 
     // Commit the first transaction - this should succeed
     let result1 = helper.commit(txn1, engine1.as_ref(), &FileSystemCommitter, &state)?;
-    match result1 {
-        CommitResult::Committed(committed) => {
-            assert_eq!(
-                committed.commit_version(),
-                1,
-                "First transaction should commit at version 1"
-            );
-        }
-        CommitResult::Conflicted(conflicted) => {
-            panic!(
-                "First transaction should not conflict, got conflict at version {}",
-                conflicted.conflict_version()
-            );
-        }
-        CommitResult::Retryable(_) => {
-            panic!("First transaction should not be retryable error");
-        }
-    }
+    assert_eq!(
+        result1.unwrap_committed().commit_version(),
+        1,
+        "First transaction should commit at version 1"
+    );
 
     // Commit the second transaction - this should result in a conflict
     let result2 = helper.commit(txn2, engine2.as_ref(), &FileSystemCommitter, &state)?;
@@ -1291,20 +1278,7 @@ async fn test_read_row_commit_versions_prefer_materialized_values() -> delta_ker
 
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     let batches = read_row_commit_version_scan(snapshot, engine)?;
-    let mut actual = HashMap::new();
-    for batch in batches {
-        let numbers = batch
-            .column_by_name("number")
-            .expect("number column not found")
-            .as_primitive::<Int32Type>();
-        let row_commit_versions = batch
-            .column_by_name("row_commit_version")
-            .expect("row_commit_version column not found")
-            .as_primitive::<Int64Type>();
-        for row in 0..batch.num_rows() {
-            actual.insert(numbers.value(row), row_commit_versions.value(row));
-        }
-    }
+    let actual = collect_number_to_column(&batches, "row_commit_version");
 
     assert_eq!(actual, HashMap::from([(10, 7), (20, 1)]));
     Ok(())
@@ -1322,9 +1296,7 @@ fn collect_number_to_column(batches: &[RecordBatch], column_name: &str) -> HashM
             .column_by_name(column_name)
             .unwrap_or_else(|| panic!("{column_name} column not found"))
             .as_primitive::<Int64Type>();
-        for i in 0..batch.num_rows() {
-            map.insert(numbers.value(i), values.value(i));
-        }
+        map.extend((0..batch.num_rows()).map(|i| (numbers.value(i), values.value(i))));
     }
     map
 }

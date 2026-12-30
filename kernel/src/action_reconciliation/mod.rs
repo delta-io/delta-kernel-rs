@@ -248,8 +248,7 @@ mod tests {
     fn test_retention_calculator_trait_deleted_file_retention_timestamp() -> KernelResult<()> {
         // Test with default retention
         let properties = TableProperties::default();
-        let calculator = MockRetentionCalculator::new(properties);
-        let result = calculator.deleted_file_retention_timestamp()?;
+        let result = MockRetentionCalculator::new(properties).deleted_file_retention_timestamp()?;
 
         // Should be current time minus 7 days (approximately)
         let now_ms = crate::utils::current_time_ms().unwrap();
@@ -263,8 +262,7 @@ mod tests {
             deleted_file_retention_duration: Some(Duration::from_secs(1800)), // 30 minutes
             ..Default::default()
         };
-        let calculator = MockRetentionCalculator::new(properties);
-        let result = calculator.deleted_file_retention_timestamp()?;
+        let result = MockRetentionCalculator::new(properties).deleted_file_retention_timestamp()?;
 
         let thirty_minutes_ms = 30 * 60 * 1000;
         assert!(result < now_ms);

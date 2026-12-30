@@ -106,9 +106,8 @@ pub extern "C" fn visit_predicate_and(
     state: &mut KernelExpressionVisitorState,
     children: &mut EngineIterator,
 ) -> usize {
-    let result = Predicate::and_from(
-        children.flat_map(|child| unwrap_kernel_predicate(state, child as usize)),
-    );
+    let predicates = children.flat_map(|child| unwrap_kernel_predicate(state, child as usize));
+    let result = Predicate::and_from(predicates);
     wrap_predicate(state, result)
 }
 
@@ -535,10 +534,8 @@ pub extern "C" fn visit_predicate_or(
     state: &mut KernelExpressionVisitorState,
     children: &mut EngineIterator,
 ) -> usize {
-    let result = Predicate::junction(
-        JunctionPredicateOp::Or,
-        children.flat_map(|child| unwrap_kernel_predicate(state, child as usize)),
-    );
+    let predicates = children.flat_map(|child| unwrap_kernel_predicate(state, child as usize));
+    let result = Predicate::junction(JunctionPredicateOp::Or, predicates);
     wrap_predicate(state, result)
 }
 
@@ -1048,7 +1045,7 @@ mod tests {
 
         assert_eq!(
             unwrap_kernel_expression(&mut state, id).unwrap(),
-            lit(Scalar::Null(data_type))
+            null_lit(data_type)
         );
     }
 
@@ -1368,10 +1365,9 @@ mod tests {
 
             let arr: ArrayRef = Arc::new(keep);
             let array_data = arr.to_data();
-            let ffi = ArrowFFIData {
-                array: FFI_ArrowArray::new(&array_data),
-                schema: FFI_ArrowSchema::try_from(array_data.data_type()).unwrap(),
-            };
+            let array = FFI_ArrowArray::new(&array_data);
+            let schema = FFI_ArrowSchema::try_from(array_data.data_type()).unwrap();
+            let ffi = ArrowFFIData { array, schema };
             unsafe { *out = EngineExecResult::Success(ffi) };
         }
         unsafe extern "C" fn noop_free(_: *mut c_void) {}
@@ -1498,10 +1494,9 @@ mod tests {
 
             let arr: ArrayRef = Arc::new(keep);
             let array_data = arr.to_data();
-            let ffi = ArrowFFIData {
-                array: FFI_ArrowArray::new(&array_data),
-                schema: FFI_ArrowSchema::try_from(array_data.data_type()).unwrap(),
-            };
+            let array = FFI_ArrowArray::new(&array_data);
+            let schema = FFI_ArrowSchema::try_from(array_data.data_type()).unwrap();
+            let ffi = ArrowFFIData { array, schema };
             unsafe { *out = EngineExecResult::Success(ffi) };
         }
         unsafe extern "C" fn noop_free(_: *mut c_void) {}

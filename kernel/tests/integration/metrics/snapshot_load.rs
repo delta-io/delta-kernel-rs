@@ -601,20 +601,12 @@ async fn crc_at_prior_version_roots_replay_at_crc_for_both_modes(
         create_table(&table_path, simple_schema(), "Test/1.0", true),
         setup_engine.as_ref(),
     )?;
-    let create_committed = helper
+    let mut snap = helper
         .commit(txn, setup_engine.as_ref(), &FileSystemCommitter, &state)?
-        .unwrap_committed();
-    create_committed
-        .post_commit_snapshot()
-        .expect("post-commit snapshot")
-        .clone()
-        .write_checksum(setup_engine.as_ref())?;
+        .unwrap_post_commit_snapshot();
+    snap.write_checksum(setup_engine.as_ref())?;
 
     // commits 1 and 2: pure Add actions, no Protocol/Metadata changes
-    let mut snap = create_committed
-        .post_commit_snapshot()
-        .expect("post-commit snapshot")
-        .clone();
     for val in [1i32, 2] {
         let (result, _) = insert_data(
             &helper,
@@ -623,11 +615,7 @@ async fn crc_at_prior_version_roots_replay_at_crc_for_both_modes(
             vec![Arc::new(Int32Array::from(vec![val]))],
         )
         .await?;
-        let c = result.unwrap_committed();
-        snap = c
-            .post_commit_snapshot()
-            .expect("post-commit snapshot")
-            .clone();
+        snap = result.unwrap_post_commit_snapshot();
     }
 
     // Measurement: build the snapshot at latest (v2); the CRC is at v0, two versions behind.

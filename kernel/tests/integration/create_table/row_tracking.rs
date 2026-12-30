@@ -294,13 +294,9 @@ fn test_create_table_with_row_tracking_and_clustering(
             .with_data_layout(DataLayout::clustered(["id"])),
         engine.as_ref(),
     )?;
-    let committed = helper
+    let snapshot = helper
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
-        .unwrap_committed();
-
-    let snapshot = committed
-        .post_commit_snapshot()
-        .expect("should have snapshot");
+        .unwrap_post_commit_snapshot();
     let table_url = Url::from_directory_path(&table_path).expect("valid path");
     let protocol = snapshot.table_configuration().protocol();
     let writer_features = protocol
@@ -375,12 +371,9 @@ async fn test_create_table_with_row_tracking_and_clustering_and_data(
         .await?;
     helper.stage_file_additions(&mut txn, add_files, &state)?;
 
-    let committed = helper
+    let snapshot = helper
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
-        .unwrap_committed();
-    let snapshot = committed
-        .post_commit_snapshot()
-        .expect("should have snapshot");
+        .unwrap_post_commit_snapshot();
     let table_url = Url::from_directory_path(&table_path).expect("valid path");
 
     // Both features must be present in the protocol exactly once

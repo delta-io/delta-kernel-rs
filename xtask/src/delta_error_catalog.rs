@@ -301,10 +301,9 @@ fn variant_name(name: &str) -> String {
     let mut variant = String::with_capacity(name.len());
     for word in name.split(['_', '.']) {
         let mut chars = word.chars();
-        if let Some(first) = chars.next() {
-            variant.push(first.to_ascii_uppercase());
-            variant.extend(chars.map(|c| c.to_ascii_lowercase()));
-        }
+        let Some(first) = chars.next() else { continue };
+        variant.push(first.to_ascii_uppercase());
+        variant.extend(chars.map(|c| c.to_ascii_lowercase()));
     }
     variant
 }
@@ -386,12 +385,6 @@ fn render(source: &Source, conditions: &[Condition]) -> Result<String, std::fmt:
             Some(sql_state) => format!("Some({sql_state:?})"),
             None => "None".to_string(),
         };
-        let parameter_names = c
-            .parameter_names
-            .iter()
-            .map(|name| format!("{name:?}"))
-            .collect::<Vec<_>>()
-            .join(", ");
         writeln!(
             out,
             "            Self::{} => ConditionMetadata {{",
@@ -401,7 +394,8 @@ fn render(source: &Source, conditions: &[Condition]) -> Result<String, std::fmt:
         writeln!(out, "                sql_state: {sql_state},")?;
         writeln!(
             out,
-            "                parameter_names: &[{parameter_names}],"
+            "                parameter_names: &{:?},",
+            c.parameter_names
         )?;
         writeln!(out, "                message_template: {:?},", c.template)?;
         writeln!(out, "            }},")?;

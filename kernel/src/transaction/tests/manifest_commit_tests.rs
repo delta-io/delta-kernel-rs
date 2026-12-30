@@ -47,10 +47,8 @@ fn dummy_root_manifest_file_meta(txn: &Transaction) -> FileMeta {
 fn with_root_manifest_file_rejects_non_adaptive_table() -> Result<()> {
     let (_engine, txn, _tempdir) = create_existing_table_txn()?;
     let file = dummy_root_manifest_file_meta(&txn);
-    assert_result_error_with_message(
-        txn.with_root_manifest_file(file),
-        "adaptiveMetadata-preview",
-    );
+    let result = txn.with_root_manifest_file(file);
+    assert_result_error_with_message(result, "adaptiveMetadata-preview");
     Ok(())
 }
 
@@ -71,10 +69,8 @@ fn validate_manifest_write_rejects_root_manifest_with_file_actions() -> Result<(
     let file = dummy_root_manifest_file_meta(&txn);
     txn = txn.with_root_manifest_file(file)?;
     add_dummy_file(&mut txn);
-    assert_result_error_with_message(
-        txn.validate_manifest_write_semantics(),
-        "cannot include file actions",
-    );
+    let result = txn.validate_manifest_write_semantics();
+    assert_result_error_with_message(result, "cannot include file actions");
     Ok(())
 }
 
@@ -121,10 +117,8 @@ fn stage_manifest_commit_rejects_when_root_manifest_staged() -> Result<()> {
     txn.effective_table_config = adaptive_table_config();
     let file = dummy_root_manifest_file_meta(&txn);
     txn = txn.with_root_manifest_file(file)?;
-    assert_result_error_with_message(
-        txn.stage_manifest_commit(engine.as_ref()),
-        "mutually exclusive",
-    );
+    let result = txn.stage_manifest_commit(engine.as_ref());
+    assert_result_error_with_message(result, "mutually exclusive");
     Ok(())
 }
 
@@ -243,10 +237,8 @@ fn commit_rejects_pending_manifest_commit() -> Result<()> {
     let (engine, mut txn, _tempdir) = create_existing_table_txn()?;
     txn.effective_table_config = adaptive_table_config();
     txn.stage_manifest_commit(engine.as_ref())?;
-    assert_result_error_with_message(
-        txn.commit(engine.as_ref(), &FileSystemCommitter),
-        "not yet supported",
-    );
+    let result = txn.commit(engine.as_ref(), &FileSystemCommitter);
+    assert_result_error_with_message(result, "not yet supported");
     Ok(())
 }
 
@@ -260,10 +252,8 @@ fn leaf_writer_ops_unsupported() -> Result<()> {
         .stage_manifest_commit(engine.as_ref())?
         .new_leaf_node_writer(engine.as_ref());
     let add_batch = create_valid_add_file_batch(false /* all_nullable */);
-    assert_result_error_with_message(
-        leaf_writer.add_files(engine.as_ref(), Box::new(ArrowEngineData::new(add_batch))),
-        "not yet supported",
-    );
+    let result = leaf_writer.add_files(engine.as_ref(), Box::new(ArrowEngineData::new(add_batch)));
+    assert_result_error_with_message(result, "not yet supported");
     assert_result_error_with_message(leaf_writer.finish(engine.as_ref()), "not yet supported");
     Ok(())
 }

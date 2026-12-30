@@ -439,11 +439,9 @@ fn validate_snapshot_hint_paths<'a>(
 ) -> KernelResult<()> {
     let log_root = log_root.as_str();
     if let Some(path) = paths.find(|path| !path.location.location.as_str().starts_with(log_root)) {
-        return Err(SnapshotHintError::LogPathOutsideRoot {
-            path: path.location.location.to_string(),
-            log_root: log_root.to_string(),
-        }
-        .into());
+        let path = path.location.location.to_string();
+        let log_root = log_root.to_string();
+        return Err(SnapshotHintError::LogPathOutsideRoot { path, log_root }.into());
     }
     Ok(())
 }
@@ -1142,10 +1140,8 @@ mod tests {
                 Some("3".to_owned())
             );
         } else {
-            assert_result_error_with_message(
-                segment.read_protocol_metadata_opt(&no_io, crc),
-                missing_originals,
-            );
+            let result = segment.read_protocol_metadata_opt(&no_io, crc);
+            assert_result_error_with_message(result, missing_originals);
         }
         if original_tail && crc_version == Some(2) {
             assert_eq!(reader.get_app_id_version("probe", engine)?, Some(3));
@@ -1161,14 +1157,10 @@ mod tests {
             let written = hinted.write_checksum(engine)?.1;
             assert_eq!(written.crc_at_version(), Some(&advanced));
         } else if crc_version != Some(3) {
-            assert_result_error_with_message(
-                reader.get_app_id_version("probe", engine),
-                missing_originals,
-            );
-            assert_result_error_with_message(
-                reader.get_domain_metadata("probe", engine),
-                missing_originals,
-            );
+            let result = reader.get_app_id_version("probe", engine);
+            assert_result_error_with_message(result, missing_originals);
+            let result = reader.get_domain_metadata("probe", engine);
+            assert_result_error_with_message(result, missing_originals);
             assert!(
                 segment
                     .try_build_crc_within_budget(engine, crc, IncrementalReplay::Unlimited)?

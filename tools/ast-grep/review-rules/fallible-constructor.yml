@@ -1,0 +1,22 @@
+id: fallible-constructor
+language: Rust
+severity: hint
+message: Use try_new for a private constructor returning Result.
+rule:
+  kind: function_item
+  all:
+    - has: {field: name, regex: '^new$'}
+    - has: {field: return_type, regex: '^(Kernel)?Result<\s*Self\s*[,>]'}
+  inside:
+    kind: declaration_list
+    inside:
+      kind: impl_item
+      not:
+        has: {field: trait, regex: '.'}
+  not:
+    any:
+      - has: {kind: visibility_modifier, regex: '^pub$'}
+      - follows:
+          kind: attribute_item
+          regex: 'internal_api'
+          stopBy: {not: {kind: attribute_item}}

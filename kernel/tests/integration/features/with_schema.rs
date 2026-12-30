@@ -316,13 +316,8 @@ async fn with_schema_adds_drops_and_renames_in_one_commit(
             .downcast_ref::<StringArray>()
             .expect("string column");
         full_names.extend(names.iter().map(|n| n.unwrap().to_string()));
-        let id = batch.column_by_name("id").expect("id column");
-        let id = id
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .expect("int column");
-        let s = batch.column_by_name("s").expect("struct column");
-        let s = s.as_any().downcast_ref::<StructArray>().expect("struct");
+        let id = test_utils::get_column!(batch, "id", Int32Array);
+        let s = test_utils::get_column!(batch, "s", StructArray);
         let a = s.column_by_name("a").expect("existing field");
         let a = a.as_any().downcast_ref::<Int32Array>().expect("int column");
         assert_eq!(a, id, "`s.a` keeps its values");
@@ -474,10 +469,8 @@ async fn with_schema_relaxes_nullability_and_rejects_tightening(
     let tightened = map_field(&v1.schema(), "arr", |field| {
         with_data_type(field, ArrayType::new(DataType::INTEGER, false))
     });
-    assert_result_error_with_message(
-        build_alter(&helper, &v1, tightened, engine.as_ref()),
-        "non-nullable",
-    );
+    let result = build_alter(&helper, &v1, tightened, engine.as_ref());
+    assert_result_error_with_message(result, "non-nullable");
     Ok(())
 }
 
@@ -1026,10 +1019,8 @@ async fn with_schema_rejects_invalid_target(
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let v0 = cm_table(&helper, &table_path, engine.as_ref(), "name", &[])?;
     let target = make_target(&v0.schema(), max_column_id(&v0));
-    assert_result_error_with_message(
-        build_alter(&helper, &v0, target, engine.as_ref()),
-        error_contains,
-    );
+    let result = build_alter(&helper, &v0, target, engine.as_ref());
+    assert_result_error_with_message(result, error_contains);
     Ok(())
 }
 
@@ -1084,10 +1075,8 @@ async fn with_schema_rejects_dropping_or_renaming_a_layout_column(
     });
 
     // THEN: the change is rejected
-    assert_result_error_with_message(
-        build_alter(&helper, &v0, target, engine.as_ref()),
-        error_contains,
-    );
+    let result = build_alter(&helper, &v0, target, engine.as_ref());
+    assert_result_error_with_message(result, error_contains);
     Ok(())
 }
 
@@ -1186,10 +1175,8 @@ async fn with_schema_rejects_a_column_name_reserved_for_change_data_feed(
     );
 
     // THEN: the name is rejected
-    assert_result_error_with_message(
-        build_alter(&helper, &v0, target, engine.as_ref()),
-        "reserved for Change Data Feed",
-    );
+    let result = build_alter(&helper, &v0, target, engine.as_ref());
+    assert_result_error_with_message(result, "reserved for Change Data Feed");
     Ok(())
 }
 
@@ -1221,10 +1208,8 @@ async fn with_schema_rejects_a_physical_name_used_by_row_tracking(
     let target = with_field_appended(&v0.schema(), field);
 
     // THEN: the physical name is rejected
-    assert_result_error_with_message(
-        build_alter(&helper, &v0, target, engine.as_ref()),
-        "already used",
-    );
+    let result = build_alter(&helper, &v0, target, engine.as_ref());
+    assert_result_error_with_message(result, "already used");
     Ok(())
 }
 
@@ -1235,10 +1220,8 @@ async fn with_schema_requires_column_mapping(helper: impl TransactionTestHelper)
     let v0 =
         create_table_and_load_snapshot(&helper, &table_path, base_schema(), engine.as_ref(), &[])?;
     let target = with_field_appended(&v0.schema(), StructField::nullable("c", DataType::STRING));
-    assert_result_error_with_message(
-        build_alter(&helper, &v0, target, engine.as_ref()),
-        "requires column mapping",
-    );
+    let result = build_alter(&helper, &v0, target, engine.as_ref());
+    assert_result_error_with_message(result, "requires column mapping");
     Ok(())
 }
 

@@ -336,11 +336,9 @@ impl Snapshot {
         )?;
 
         tracing::Span::current().record("version", table_configuration.version());
-        let crc = Self::validate_configuration_and_crc(
-            combined_log_segment,
-            &table_configuration,
-            crc_at_version.map(|(crc, _)| crc).or(base_crc),
-        )?;
+        let base = crc_at_version.map(|(crc, _)| crc).or(base_crc);
+        let crc =
+            Self::validate_configuration_and_crc(combined_log_segment, &table_configuration, base)?;
         let log_segment = current_segment
             .take()
             .ok_or_else(|| KernelError::internal_error("Missing prepared log segment"))?;
@@ -483,10 +481,9 @@ impl Snapshot {
         let (new_checkpoint_parts, new_checkpoint_hint) = if new_checkpoint_version.is_some() {
             (new_listed_files.checkpoint_parts, None)
         } else {
-            (
-                existing_log_segment.listed.checkpoint_parts.clone(),
-                existing_log_segment.last_checkpoint_metadata.clone(),
-            )
+            let checkpoint_parts = existing_log_segment.listed.checkpoint_parts.clone();
+            let last_checkpoint_metadata = existing_log_segment.last_checkpoint_metadata.clone();
+            (checkpoint_parts, last_checkpoint_metadata)
         };
         let combined_log_segment = LogSegment::try_new_for_snapshot(
             LogSegmentFiles {

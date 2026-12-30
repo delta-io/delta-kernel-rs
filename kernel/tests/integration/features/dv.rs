@@ -14,7 +14,7 @@ use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::object_store::ObjectStoreExt as _;
 use delta_kernel::scan::StatsOptions;
 use delta_kernel::schema::schema_ref;
-use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
+use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::{EngineData, KernelError, KernelResult, Result, ResultIterator, Snapshot};
 use itertools::Itertools;
 use rstest::rstest;
@@ -75,8 +75,7 @@ fn test_table_scan(
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref())?;
     let scan = snapshot.scan_builder().build()?;
 
-    let stream = scan.execute(engine)?;
-    let total_rows = count_total_scan_rows(stream)?;
+    let total_rows = count_total_scan_rows(scan.execute(engine)?)?;
     assert_eq!(total_rows, expected_rows);
     Ok(())
 }
@@ -121,10 +120,7 @@ fn verify_sorted_scan_results(
 
     // Sort and compare values
     actual_values.sort();
-    let mut expected_values_sorted = expected_values
-        .iter()
-        .map(|s| s.to_string())
-        .collect::<Vec<_>>();
+    let mut expected_values_sorted = expected_values.iter().map(|s| s.to_string()).collect_vec();
     expected_values_sorted.sort();
     assert_eq!(
         actual_values, expected_values_sorted,
@@ -229,14 +225,13 @@ async fn test_write_deletion_vectors_end_to_end(
 
     helper.stage_file_additions(&mut txn, add_metadata, &state)?;
     let commit_result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
-    assert!(matches!(commit_result, CommitResult::Committed(_)));
+    commit_result.unwrap_committed();
 
     // Step 3: Verify we can read all 20 rows before deletion
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
 
     let scan = snapshot.scan_builder().build()?;
-    let stream = scan.execute(engine.clone())?;
-    let total_rows_before = count_total_scan_rows(stream)?;
+    let total_rows_before = count_total_scan_rows(scan.execute(engine.clone())?)?;
     assert_eq!(total_rows_before, 20, "Should have 20 rows before deletion");
 
     // Step 4: First deletion - Apply DV only to the first file (delete rows 2, 5, and 7)
@@ -261,7 +256,7 @@ async fn test_write_deletion_vectors_end_to_end(
 
     helper.update_deletion_vectors(&mut txn, dv_map, scan_files.into_iter().map(Ok), &state)?;
     let commit_result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
-    assert!(matches!(commit_result, CommitResult::Committed(_)));
+    commit_result.unwrap_committed();
 
     // Step 6: Verify first deletion - should have 17 rows (7 from file 1 + 10 from file 2)
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
@@ -319,7 +314,7 @@ async fn test_write_deletion_vectors_end_to_end(
         &state,
     )?;
     let commit_result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
-    assert!(matches!(commit_result, CommitResult::Committed(_)));
+    commit_result.unwrap_committed();
 
     // Step 9: Verify final deletion - should have 14 rows (6 from file 1 + 8 from file 2)
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;

@@ -120,9 +120,8 @@ pub(crate) fn read_add_actions_from_amt(
         root_actions.push(converter.convert(batch.as_ref(), |_| Ok(vec![]))?);
     }
     let leaf_actions = LeafToAddActions::try_new(engine, leaves.leaves, ctx, cancellation_token)?;
-    Ok(Box::new(
-        root_actions.into_iter().map(Ok).chain(leaf_actions),
-    ))
+    let actions = root_actions.into_iter().map(Ok).chain(leaf_actions);
+    Ok(Box::new(actions))
 }
 
 /// Values the read path needs but cannot derive from an AMT entry, so the caller must supply them.
@@ -650,7 +649,7 @@ impl LeafReadContext {
     /// # Errors
     /// Returns an error if `parent` has a null `sequence_number` or `first_row_id`, or if the
     /// evaluator cannot be constructed.
-    fn new(
+    fn try_new(
         parent: &TrackingInfo,
         converter: impl FnOnce() -> KernelResult<EntryConverter>,
     ) -> KernelResult<Self> {
@@ -721,9 +720,8 @@ fn schema_with<'a>(
     extra: impl IntoIterator<Item = &'a StructType>,
 ) -> SchemaRef {
     let extra_fields = extra.into_iter().flat_map(StructType::fields);
-    Arc::new(StructType::new_unchecked(
-        schema.fields().chain(extra_fields).cloned(),
-    ))
+    let fields = schema.fields().chain(extra_fields).cloned();
+    Arc::new(StructType::new_unchecked(fields))
 }
 
 /// Index of the first of the [`TRACKING_COLUMNS`] getters that end `getters`.
@@ -750,8 +748,8 @@ impl LeafToAddActions {
     /// # Errors
     /// Returns an error if two leaves share a location (their batches could not be told apart), if
     /// a leaf to read cannot yet be read (see [`LeafRef::check_readable`]), if a leaf's
-    /// context cannot be built (see [`LeafReadContext::new`]), or if the engine fails to start the
-    /// read.
+    /// context cannot be built (see [`LeafReadContext::try_new`]), or if the engine cannot start
+    /// the read.
     fn try_new(
         engine: &dyn Engine,
         leaves: Vec<LeafRef>,
@@ -773,7 +771,7 @@ impl LeafToAddActions {
             .map(|leaf| {
                 leaf.check_readable()?;
                 let location = leaf.file_meta.location.to_string();
-                let context = LeafReadContext::new(&leaf.parent_info, || {
+                let context = LeafReadContext::try_new(&leaf.parent_info, || {
                     if let Some(shared) = &converter {
                         return Ok(EntryConverter {
                             marker: make_entry_marker(engine, &kind.read_schema, leaf.removed)?,
@@ -997,15 +995,14 @@ fn build_entry_to_add_expression(
     // `struct_expr_from_schema` fills every unmatched (nullable) field with a typed null.
     let add = struct_expr_from_schema(&ctx.action_schema(), |name| {
         Some(match name {
-            n if n == PATH_NAME => Expression::coalesce([
-                Expression::column([ENCODED_PATH_HELPER]),
-                Expression::column([LOCATION]),
-            ]),
+            n if n == PATH_NAME => {
+                Expression::coalesce([col!(ENCODED_PATH_HELPER), col!(LOCATION)])
+            }
             // TODO(#3320): read partition values from the entry's `partition` tuple once the read
             // path carries a partition spec.
             n if n == PARTITION_VALUES_NAME => empty_partition_values.clone(),
-            n if n == SIZE_NAME => Expression::column([FILE_SIZE_IN_BYTES]),
-            n if n == TAGS_NAME => Expression::column([TAGS]),
+            n if n == SIZE_NAME => col!(FILE_SIZE_IN_BYTES),
+            n if n == TAGS_NAME => col!(TAGS),
             // The AMT entry carries neither of these; both come from the caller's `ReadContext`.
             n if n == MODIFICATION_TIME_NAME => lit(ctx.modification_time),
             n if n == DATA_CHANGE_NAME => lit(ctx.data_change),
@@ -1459,7 +1456,7 @@ mod tests {
 
     /// A leaf context under [`valid_parent`] for batches built by [`leaf_batch`].
     fn leaf_ctx(engine: &dyn Engine, removed: Predicate) -> LeafReadContext {
-        LeafReadContext::new(&valid_parent(), || {
+        LeafReadContext::try_new(&valid_parent(), || {
             make_entry_converter(engine, &read_ctx(), &leaf_kind(), removed)
         })
         .unwrap()
@@ -1653,10 +1650,8 @@ mod tests {
     #[test]
     fn leaf_ref_rejects_wrong_getter_count() {
         let table_root = Url::parse("memory:///table/").unwrap();
-        assert_result_error_with_message(
-            LeafRef::try_from_getters(0, &[], &table_root),
-            "AMT leaf reference getters, got 0",
-        );
+        let result = LeafRef::try_from_getters(0, &[], &table_root);
+        assert_result_error_with_message(result, "AMT leaf reference getters, got 0");
     }
 
     #[test]
@@ -1683,11 +1678,8 @@ mod tests {
             .unwrap()
             .into_iter()
             .map(|l| {
-                (
-                    l.file_meta.location.to_string(),
-                    l.file_meta.size,
-                    l.parent_info,
-                )
+                let location = l.file_meta.location.to_string();
+                (location, l.file_meta.size, l.parent_info)
             })
             .collect();
         assert_eq!(leaves, expected);
@@ -1716,10 +1708,8 @@ mod tests {
         let entry = data_manifest_entry("leaf.parquet", 1, TrackingStatus::Existing);
         let batch = struct_batch(&engine, &[with_field(&entry.into(), path, value)]);
         let mut visitor = LeafRefVisitor::new(&table_root);
-        assert_result_error_with_message(
-            visitor.visit_batch(batch.as_ref(), vec![true; batch.len()]),
-            message,
-        );
+        let result = visitor.visit_batch(batch.as_ref(), vec![true; batch.len()]);
+        assert_result_error_with_message(result, message);
     }
 
     #[test]
@@ -1730,10 +1720,8 @@ mod tests {
         let batch = entry_batch(&engine, &[entry]);
         let mut visitor = LeafRefVisitor::new(&table_root);
         visitor.visit_batch(batch.as_ref(), vec![false]).unwrap();
-        assert_result_error_with_message(
-            visitor.visit_rows_of(batch.as_ref()),
-            "visited a row outside `visit_batch`",
-        );
+        let result = visitor.visit_rows_of(batch.as_ref());
+        assert_result_error_with_message(result, "visited a row outside `visit_batch`");
     }
 
     // === Manifest read schemas ===
@@ -1900,10 +1888,9 @@ mod tests {
         // `clusteringProvider` stats struct.
         let engine = SyncEngine::in_memory();
         let (stats_type, stats_value) = if with_clustering {
-            (
-                content_stats_with_clustering(),
-                content_stats_value_with_clustering(Scalar::from(LIQUID)),
-            )
+            let schema = content_stats_with_clustering();
+            let stats = content_stats_value_with_clustering(Scalar::from(LIQUID));
+            (schema, stats)
         } else {
             (x_full_stats(), x_full_stats_value())
         };
@@ -2090,15 +2077,13 @@ mod tests {
             .unwrap();
 
         let (mut entry, no_dv_entry) = if in_leaf {
-            (
-                leaf_entry("a.parquet", 100, 20, Some(1), Some(5), Some(0)),
-                leaf_entry("b.parquet", 100, 20, Some(1), Some(5), Some(20)),
-            )
+            let first = leaf_entry("a.parquet", 100, 20, Some(1), Some(5), Some(0));
+            let second = leaf_entry("b.parquet", 100, 20, Some(1), Some(5), Some(20));
+            (first, second)
         } else {
-            (
-                added_data_entry("a.parquet", 100, 20, 0, 5),
-                added_data_entry("b.parquet", 100, 20, 20, 5),
-            )
+            let first = added_data_entry("a.parquet", 100, 20, 0, 5);
+            let second = added_data_entry("b.parquet", 100, 20, 20, 5);
+            (first, second)
         };
         entry.tracking.status = status;
         if status == TrackingStatus::Modified {
@@ -2497,7 +2482,7 @@ mod tests {
         };
         let kind = ManifestKind::leaf(None);
         let contexts = [a, b].map(|file| {
-            let context = LeafReadContext::new(&valid_parent(), || {
+            let context = LeafReadContext::try_new(&valid_parent(), || {
                 make_entry_converter(&engine, &read_ctx(), &kind, Predicate::FALSE)
             })
             .unwrap();
@@ -2766,10 +2751,8 @@ mod tests {
         let engine = SyncEngine::in_memory();
         let missing = data_manifest_entry("metadata/missing.parquet", 1, TrackingStatus::Added);
         let checkpoint = write_root(&engine, &[missing]);
-        assert_result_error_with_message(
-            read_tree(&engine, &checkpoint),
-            "metadata/missing.parquet",
-        );
+        let result = read_tree(&engine, &checkpoint);
+        assert_result_error_with_message(result, "metadata/missing.parquet");
     }
 
     #[test]
@@ -2835,10 +2818,8 @@ mod tests {
     fn read_add_actions_from_amt_rejects_dot_segment_in_live_location() {
         let engine = SyncEngine::in_memory();
         let checkpoint = write_root(&engine, &[added_data_entry("../a.parquet", 1, 1, 0, 0)]);
-        assert_result_error_with_message(
-            read_tree(&engine, &checkpoint),
-            "contains a '.' or '..' segment",
-        );
+        let result = read_tree(&engine, &checkpoint);
+        assert_result_error_with_message(result, "contains a '.' or '..' segment");
     }
 
     #[test]
@@ -3013,8 +2994,7 @@ mod tests {
         let mut entry = added_data_entry("deletes.parquet", 1, 1, 0, 0);
         entry.content_type = DataContentType::DeleteManifest;
         entry.tracking.status = status;
-        let result = convert(&[entry]);
-        assert_result_error_with_message(result, "live DeleteManifest entry");
+        assert_result_error_with_message(convert(&[entry]), "live DeleteManifest entry");
     }
 
     /// A dropped entry is not validated: an unsupported file format, partition spec, or deletion
@@ -3510,7 +3490,7 @@ mod tests {
             file_sequence_number,
             first_row_id,
         );
-        let result = LeafReadContext::new(&parent, || {
+        let result = LeafReadContext::try_new(&parent, || {
             make_entry_converter(&engine, &read_ctx(), &leaf_kind(), Predicate::FALSE)
         });
         assert_result_error_with_message(result, expected_field);
@@ -3974,9 +3954,8 @@ mod tests {
             let paths = add.column_by_name(PATH_NAME).unwrap().as_string::<i32>();
             let base_row_ids = add.column_by_name(BASE_ROW_ID_NAME).unwrap();
             let base_row_ids = base_row_ids.as_primitive::<Int64Type>();
-            for row in 0..batch.num_rows() {
-                adds.push((paths.value(row).to_string(), base_row_ids.value(row)));
-            }
+            let add_row = |i| (paths.value(i).to_string(), base_row_ids.value(i));
+            adds.extend((0..batch.num_rows()).map(add_row));
         }
         Ok(adds)
     }
@@ -4022,9 +4001,8 @@ mod tests {
             read_tree_skipping(&engine, &checkpoint, Pred::gt(col!("phys_id"), lit(100i64)));
         assert_eq!(skipped.unwrap(), vec![("high.parquet".to_string(), 1000)]);
 
-        assert_result_error_with_message(
-            read_tree_skipping(&engine, &checkpoint, Pred::lt(col!("phys_id"), lit(100i64))),
-            "only supports format version",
-        );
+        let result =
+            read_tree_skipping(&engine, &checkpoint, Pred::lt(col!("phys_id"), lit(100i64)));
+        assert_result_error_with_message(result, "only supports format version");
     }
 }

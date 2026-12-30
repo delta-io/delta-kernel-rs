@@ -221,10 +221,9 @@ impl ArrayData {
         elements: impl IntoIterator<Item = impl Into<Scalar>>,
         contains_null: bool,
     ) -> Self {
-        Self {
-            tpe: ArrayType::new(T::to_data_type(), contains_null),
-            elements: elements.into_iter().map(Into::into).collect(),
-        }
+        let tpe = ArrayType::new(T::to_data_type(), contains_null);
+        let elements = elements.into_iter().map(Into::into).collect();
+        Self { tpe, elements }
     }
 }
 
@@ -312,10 +311,9 @@ impl MapData {
         pairs: impl IntoIterator<Item = (impl Into<Scalar>, impl Into<Scalar>)>,
         value_contains_null: bool,
     ) -> Self {
-        Self {
-            data_type: MapType::new(K::to_data_type(), V::to_data_type(), value_contains_null),
-            pairs: Vec::from_iter(pairs.into_iter().map(|(k, v)| (k.into(), v.into()))),
-        }
+        let data_type = MapType::new(K::to_data_type(), V::to_data_type(), value_contains_null);
+        let pairs = Vec::from_iter(pairs.into_iter().map(|(k, v)| (k.into(), v.into())));
+        Self { data_type, pairs }
     }
 }
 
@@ -543,8 +541,7 @@ impl Scalar {
     /// Constructs a Decimal value from raw parts
     pub fn decimal(bits: impl Into<i128>, precision: u8, scale: u8) -> KernelResult<Self> {
         let dtype = DecimalType::try_new(precision, scale)?;
-        let dval = DecimalData::try_new(bits, dtype)?;
-        Ok(Self::Decimal(dval))
+        Ok(Self::Decimal(DecimalData::try_new(bits, dtype)?))
     }
 
     /// Constructs a year-month interval from a signed total-month count and its ANSI qualifier.
@@ -647,8 +644,7 @@ impl Display for Scalar {
             Self::Double(fl) => write!(f, "{fl}"),
             Self::String(s) => write!(f, "'{s}'"),
             Self::Boolean(b) => write!(f, "{b}"),
-            Self::Timestamp(ts) => write!(f, "{ts}"),
-            Self::TimestampNtz(ts) => write!(f, "{ts}"),
+            Self::Timestamp(ts) | Self::TimestampNtz(ts) => write!(f, "{ts}"),
             Self::IntervalYearMonth(data) => write!(f, "{}", data.months()),
             Self::IntervalDayTime(data) => write!(f, "{}", data.micros()),
             Self::Date(d) => write!(f, "{d}"),
@@ -1289,15 +1285,13 @@ fn parse_year_month_interval(raw: &str, target: IntervalYearToMonthType) -> Kern
             if months >= MONTHS_PER_YEAR as u32 {
                 return Err(parse_error());
             }
-            (
-                IntervalYearToMonth,
-                years
-                    .parse::<u32>()
-                    .ok()
-                    .and_then(|years| years.checked_mul(MONTHS_PER_YEAR as u32))
-                    .and_then(|years| years.checked_add(months))
-                    .ok_or_else(parse_error)?,
-            )
+            let total_months = years
+                .parse::<u32>()
+                .ok()
+                .and_then(|years| years.checked_mul(MONTHS_PER_YEAR as u32))
+                .and_then(|years| years.checked_add(months))
+                .ok_or_else(parse_error)?;
+            (IntervalYearToMonth, total_months)
         }
         _ => return Err(parse_error()),
     };
@@ -1459,14 +1453,12 @@ mod tests {
         expect_scale: u8,
     ) -> KernelResult<()> {
         let s = PrimitiveType::decimal(expect_prec, expect_scale)?;
-        match s.parse_scalar(raw)? {
-            Scalar::Decimal(val) => {
-                assert_eq!(val.bits(), expect_int);
-                assert_eq!(val.precision(), expect_prec);
-                assert_eq!(val.scale(), expect_scale);
-            }
-            _ => panic!("Didn't parse as decimal"),
+        let Scalar::Decimal(val) = s.parse_scalar(raw)? else {
+            panic!("Didn't parse as decimal")
         };
+        assert_eq!(val.bits(), expect_int);
+        assert_eq!(val.precision(), expect_prec);
+        assert_eq!(val.scale(), expect_scale);
         Ok(())
     }
 
@@ -1937,23 +1929,21 @@ mod tests {
         let string_vec = vec!["hello".to_string(), "world".to_string()];
         let string_scalar = Scalar::from(string_vec);
 
-        if let Scalar::Array(array_data) = string_scalar {
-            let expected_array_type = ArrayType::new(DataType::STRING, false);
-            assert_eq!(array_data.array_type(), &expected_array_type);
-        } else {
+        let Scalar::Array(array_data) = string_scalar else {
             panic!("Expected Array scalar");
-        }
+        };
+        let expected_array_type = ArrayType::new(DataType::STRING, false);
+        assert_eq!(array_data.array_type(), &expected_array_type);
 
         // Test with bool Vec
         let bool_vec = vec![true, false, true];
         let bool_scalar = Scalar::from(bool_vec);
 
-        if let Scalar::Array(array_data) = bool_scalar {
-            let expected_array_type = ArrayType::new(DataType::BOOLEAN, false);
-            assert_eq!(array_data.array_type(), &expected_array_type);
-        } else {
+        let Scalar::Array(array_data) = bool_scalar else {
             panic!("Expected Array scalar");
-        }
+        };
+        let expected_array_type = ArrayType::new(DataType::BOOLEAN, false);
+        assert_eq!(array_data.array_type(), &expected_array_type);
     }
 
     #[test]
@@ -1969,11 +1959,10 @@ mod tests {
         assert_eq!(scalar.data_type(), DataType::BINARY);
 
         // Extract the binary data and verify contents
-        if let Scalar::Binary(data) = scalar {
-            assert_eq!(data, vec![1, 2, 3, 4, 5]);
-        } else {
+        let Scalar::Binary(data) = scalar else {
             panic!("Expected Binary scalar");
-        }
+        };
+        assert_eq!(data, vec![1, 2, 3, 4, 5]);
 
         // Owned Vec moves into Binary without reallocation via slice.
         let owned = vec![9u8, 8, 7];
@@ -1987,11 +1976,10 @@ mod tests {
         let empty_scalar: Scalar = empty_bytes.into();
 
         assert!(matches!(empty_scalar, Scalar::Binary(_)));
-        if let Scalar::Binary(data) = empty_scalar {
-            assert!(data.is_empty());
-        } else {
+        let Scalar::Binary(data) = empty_scalar else {
             panic!("Expected Binary scalar");
-        }
+        };
+        assert!(data.is_empty());
     }
 
     const INTERVAL_YM_LITERAL: &str = "INTERVAL '1-0' YEAR TO MONTH";
@@ -2847,10 +2835,8 @@ mod tests {
     fn derived_struct_conversion_requires_exact_field_count() {
         let values = vec![Scalar::from(1)];
         let struct_data = StructData::from_values_unchecked(Person::schema_ref().clone(), values);
-        assert_result_error_with_message(
-            Person::try_from(struct_data),
-            "expected 3 struct values, found 1 struct values",
-        );
+        let result = Person::try_from(struct_data);
+        assert_result_error_with_message(result, "expected 3 struct values, found 1 struct values");
     }
 
     #[test]
@@ -2882,10 +2868,8 @@ mod tests {
                 Scalar::from(vec!["ace".to_string()]),
             ],
         );
-        assert_result_error_with_message(
-            Person::try_from(person),
-            "address.city: expected String, found integer",
-        );
+        let result = Person::try_from(person);
+        assert_result_error_with_message(result, "address.city: expected String, found integer");
     }
 
     #[test]
@@ -2899,10 +2883,8 @@ mod tests {
             [Scalar::from(address)],
         )
         .unwrap();
-        assert_result_error_with_message(
-            Vec::<Address>::try_from(Scalar::from(array)),
-            "[0].city: expected String, found integer",
-        );
+        let result = Vec::<Address>::try_from(Scalar::from(array));
+        assert_result_error_with_message(result, "[0].city: expected String, found integer");
     }
 
     #[test]
@@ -2915,9 +2897,7 @@ mod tests {
             },
             vec![Scalar::from("NYC"), Scalar::null(DataType::STRING)],
         );
-        assert_result_error_with_message(
-            Address::try_from(address),
-            "zip: expected integer, found string",
-        );
+        let result = Address::try_from(address);
+        assert_result_error_with_message(result, "zip: expected integer, found string");
     }
 }

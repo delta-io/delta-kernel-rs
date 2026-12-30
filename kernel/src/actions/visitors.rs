@@ -385,17 +385,15 @@ impl RowVisitor for SetTransactionVisitor {
     fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
         // Assumes batches are visited in reverse order relative to the log
         for i in 0..row_count {
-            if let Some(app_id) = getters[0].get_opt(i, "txn.appId")? {
-                // if caller requested a specific id then only visit matches
-                if self
+            if let Some(app_id) = getters[0].get_opt(i, "txn.appId")?
+                && self
                     .application_id
                     .as_ref()
                     .is_none_or(|requested| requested.eq(&app_id))
-                {
-                    let txn = SetTransactionVisitor::visit_txn(i, app_id, getters)?;
-                    if !self.set_transactions.contains_key(&txn.app_id) {
-                        self.set_transactions.insert(txn.app_id.clone(), txn);
-                    }
+            {
+                let txn = SetTransactionVisitor::visit_txn(i, app_id, getters)?;
+                if !self.set_transactions.contains_key(&txn.app_id) {
+                    self.set_transactions.insert(txn.app_id.clone(), txn);
                 }
             }
         }
@@ -529,19 +527,18 @@ impl RowVisitor for DomainMetadataVisitor {
         // Requires that batches are visited in reverse order relative to the log
         for i in 0..row_count {
             let domain: Option<String> = getters[0].get_opt(i, "domainMetadata.domain")?;
-            if let Some(domain) = domain {
-                // if caller requested specific domains then only visit matches
-                let filter = self.domain_filter.as_ref();
-                if filter.is_none_or(|requested| requested.contains(&domain)) {
-                    // Since batches are visited newest-first, a domain already present in
-                    // domain_metadatas was found in a newer commit and takes precedence.
-                    // Use Entry::Vacant so we only read configuration/removed when the
-                    // slot is actually empty, avoiding unnecessary field access.
-                    if let Entry::Vacant(entry) = self.domain_metadatas.entry(domain.clone()) {
-                        let domain_metadata =
-                            DomainMetadataVisitor::visit_domain_metadata(i, domain, getters)?;
-                        entry.insert(domain_metadata);
-                    }
+            let Some(domain) = domain else { continue };
+            // if caller requested specific domains then only visit matches
+            let filter = self.domain_filter.as_ref();
+            if filter.is_none_or(|requested| requested.contains(&domain)) {
+                // Since batches are visited newest-first, a domain already present in
+                // domain_metadatas was found in a newer commit and takes precedence.
+                // Use Entry::Vacant so we only read configuration/removed when the
+                // slot is actually empty, avoiding unnecessary field access.
+                if let Entry::Vacant(entry) = self.domain_metadatas.entry(domain.clone()) {
+                    let domain_metadata =
+                        DomainMetadataVisitor::visit_domain_metadata(i, domain, getters)?;
+                    entry.insert(domain_metadata);
                 }
             }
         }
@@ -564,23 +561,21 @@ pub(crate) fn visit_deletion_vector_at<'a>(
 
     let storage_type_opt: Option<String> =
         getters[0].get_opt(row_index, "remove.deletionVector.storageType")?;
-    if let Some(storage_type_str) = storage_type_opt {
-        let storage_type = storage_type_str.parse()?;
-        let path_or_inline_dv: String =
-            getters[1].get(row_index, "deletionVector.pathOrInlineDv")?;
-        let offset: Option<i32> = getters[2].get_opt(row_index, "deletionVector.offset")?;
-        let size_in_bytes: i32 = getters[3].get(row_index, "deletionVector.sizeInBytes")?;
-        let cardinality: i64 = getters[4].get(row_index, "deletionVector.cardinality")?;
-        Ok(Some(DeletionVectorDescriptor {
-            storage_type,
-            path_or_inline_dv,
-            offset,
-            size_in_bytes,
-            cardinality,
-        }))
-    } else {
-        Ok(None)
-    }
+    let Some(storage_type_str) = storage_type_opt else {
+        return Ok(None);
+    };
+    let storage_type = storage_type_str.parse()?;
+    let path_or_inline_dv: String = getters[1].get(row_index, "deletionVector.pathOrInlineDv")?;
+    let offset: Option<i32> = getters[2].get_opt(row_index, "deletionVector.offset")?;
+    let size_in_bytes: i32 = getters[3].get(row_index, "deletionVector.sizeInBytes")?;
+    let cardinality: i64 = getters[4].get(row_index, "deletionVector.cardinality")?;
+    Ok(Some(DeletionVectorDescriptor {
+        storage_type,
+        path_or_inline_dv,
+        offset,
+        size_in_bytes,
+        cardinality,
+    }))
 }
 
 /// Get a back reference out of some engine data. The caller slices `getters` so it starts with the
@@ -599,12 +594,11 @@ fn visit_back_reference_at<'a>(
     }
 
     let manifest_opt: Option<String> = getters[0].get_opt(row_index, "backReference.manifest")?;
-    if let Some(manifest) = manifest_opt {
-        let pos: i32 = getters[1].get(row_index, "backReference.pos")?;
-        Ok(Some(BackReference { manifest, pos }))
-    } else {
-        Ok(None)
-    }
+    let Some(manifest) = manifest_opt else {
+        return Ok(None);
+    };
+    let pos: i32 = getters[1].get(row_index, "backReference.pos")?;
+    Ok(Some(BackReference { manifest, pos }))
 }
 
 /// Get a Metadata out of some engine data. Note that Ok(None) is returned if there is no Metadata
@@ -1133,8 +1127,7 @@ mod tests {
 
     #[test]
     fn test_parse_protocol() -> KernelResult<()> {
-        let data = action_batch();
-        let parsed = Protocol::try_new_from_data(data.as_ref())?.unwrap();
+        let parsed = Protocol::try_new_from_data(action_batch().as_ref())?.unwrap();
         let expected = Protocol {
             min_reader_version: 3,
             min_writer_version: 7,
@@ -1492,8 +1485,7 @@ mod tests {
 
     #[test]
     fn test_parse_metadata() -> KernelResult<()> {
-        let data = action_batch();
-        let parsed = Metadata::try_new_from_data(data.as_ref())?.unwrap();
+        let parsed = Metadata::try_new_from_data(action_batch().as_ref())?.unwrap();
 
         use crate::table_properties::{
             COLUMN_MAPPING_MODE, ENABLE_CHANGE_DATA_FEED, ENABLE_DELETION_VECTORS,

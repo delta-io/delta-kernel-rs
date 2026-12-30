@@ -1,0 +1,15 @@
+id: error-guard
+language: Rust
+severity: hint
+message: Return the error first if a guard or let-else flattens the success path.
+rule:
+  any:
+    - pattern: 'if $COND { $$$BODY } else { Err($ERR) }'
+    - pattern: 'if $COND { $$$BODY } else { return Err($ERR); }'
+  not:
+    inside: {kind: else_clause}
+  has:
+    field: consequence
+    any:
+      - regex: '^(?:[^\n]*\n){3}'
+      - has: {kind: expression_statement}

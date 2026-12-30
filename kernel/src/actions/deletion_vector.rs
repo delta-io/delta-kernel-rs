@@ -788,8 +788,7 @@ fn treemap_to_bools_with(treemap: RoaringTreemap, set_bit: bool) -> Vec<bool> {
             let bitmaps = treemap.bitmaps();
             for (index, bitmap) in bitmaps {
                 for bit in bitmap.iter() {
-                    let vec_index = combine(index, bit);
-                    result[vec_index] = set_bit;
+                    result[combine(index, bit)] = set_bit;
                 }
             }
             result
@@ -1108,11 +1107,7 @@ mod tests {
     ) {
         let parent = Url::parse("s3://mytable/").unwrap();
         let dv = dv_with_path(DeletionVectorStorageType::PersistedUnencodedRelative, path);
-        let err = dv.absolute_path(&parent).unwrap_err().to_string();
-        assert!(
-            err.contains(expected),
-            "error {err:?} did not contain {expected:?}"
-        );
+        assert_result_error_with_message(dv.absolute_path(&parent), expected);
     }
 
     fn dv_with_path(
@@ -1184,11 +1179,7 @@ mod tests {
         #[case] expected_error: &str,
     ) {
         let dv = dv_with_path(storage_type, path_or_inline_dv);
-        let err = dv.relative_path().unwrap_err().to_string();
-        assert!(
-            err.contains(expected_error),
-            "error {err:?} did not contain {expected_error:?}"
-        );
+        assert_result_error_with_message(dv.relative_path(), expected_error);
     }
 
     #[test]

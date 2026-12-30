@@ -206,8 +206,7 @@ mod tests {
 
     #[test]
     fn read_configs_use_explicit_entry() {
-        let registry = registry_from_str(FULL_REGISTRY);
-        let configs = registry
+        let configs = registry_from_str(FULL_REGISTRY)
             .read_configs(&read_workload("v2", "readMetadataLatest"))
             .unwrap();
         let names: Vec<_> = configs.iter().map(|c| c.name.as_str()).collect();
@@ -233,16 +232,13 @@ mod tests {
         let mut workload = read_workload("v2", "readMetadataLatest");
         workload.table_info.table_info_dir.clear();
 
-        assert_result_error_with_message(
-            registry.read_configs(&workload),
-            "could not derive a registry table key",
-        );
+        let result = registry.read_configs(&workload);
+        assert_result_error_with_message(result, "could not derive a registry table key");
     }
 
     #[test]
     fn workload_validation_accepts_read_configs_for_read_workload() {
-        let registry = registry_from_str(FULL_REGISTRY);
-        registry
+        registry_from_str(FULL_REGISTRY)
             .validate(&[read_workload("v2", "readMetadataLatest")])
             .unwrap();
     }

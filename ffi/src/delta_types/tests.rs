@@ -75,14 +75,13 @@ fn last_checkpoint_with_parts(parts: u64) -> FfiLastCheckpoint {
 }
 
 fn empty_strings(present: bool) -> OptionalValue<FfiStringArray> {
-    if present {
-        OptionalValue::Some(FfiStringArray {
-            ptr: std::ptr::null(),
-            len: 0,
-        })
-    } else {
-        OptionalValue::None
+    if !present {
+        return OptionalValue::None;
     }
+    OptionalValue::Some(FfiStringArray {
+        ptr: std::ptr::null(),
+        len: 0,
+    })
 }
 
 fn empty_map() -> FfiStringMap {
@@ -752,8 +751,7 @@ fn typed_metadata_rejects_duplicate_map_keys() {
         ..test_metadata()
     };
 
-    let error = unsafe { value.try_to_kernel() }.unwrap_err();
-    assert!(error.to_string().contains("duplicate map key: key"));
+    assert_result_error_with_message(unsafe { value.try_to_kernel() }, "duplicate map key: key");
 }
 
 #[test]

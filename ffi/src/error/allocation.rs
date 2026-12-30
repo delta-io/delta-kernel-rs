@@ -253,10 +253,9 @@ mod tests {
         ];
         for parameter in unsafe { error.parameters.try_as_slice().unwrap() } {
             fields.push(unsafe {
-                (
-                    parameter.key.try_to_string().unwrap(),
-                    parameter.value.try_to_string().unwrap(),
-                )
+                let key = parameter.key.try_to_string().unwrap();
+                let value = parameter.value.try_to_string().unwrap();
+                (key, value)
             });
         }
         unsafe { capture(context, fields) }
@@ -278,10 +277,9 @@ mod tests {
         };
         for parameter in unsafe { error.parameters.try_as_slice().unwrap() } {
             fields.push(unsafe {
-                (
-                    parameter.key.try_to_string().unwrap(),
-                    parameter.value.try_to_string().unwrap(),
-                )
+                let key = parameter.key.try_to_string().unwrap();
+                let value = parameter.value.try_to_string().unwrap();
+                (key, value)
             });
         }
         fields.push(("message".into(), unsafe {
@@ -584,10 +582,8 @@ mod tests {
         let error = if delta_error {
             DeltaError::path_does_not_exist("memory:///table/", Some(Box::new(source))).into()
         } else {
-            KernelError::GenericError {
-                source: Box::new(source),
-            }
-            .into()
+            let source = Box::new(source);
+            KernelError::GenericError { source }.into()
         };
         let expected_backtrace = if let Error::Delta(error) = &error {
             let captured = error.backtrace().status() == BacktraceStatus::Captured;

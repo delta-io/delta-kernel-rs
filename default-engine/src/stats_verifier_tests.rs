@@ -106,8 +106,7 @@ mod tests {
 
     #[test]
     fn test_verifier_with_empty_add_files() {
-        let columns = vec![(column_name!("col"), DataType::LONG)];
-        let verifier = StatsColumnVerifier::new(columns);
+        let verifier = StatsColumnVerifier::new(vec![(column_name!("col"), DataType::LONG)]);
         let add_files: [Box<dyn EngineData>; 0] = [];
         let result = verifier.verify(&add_files);
         assert!(result.is_ok());
@@ -123,8 +122,7 @@ mod tests {
             vec![Some(100), Some(50)],
         );
 
-        let columns = vec![(column_name!("col"), DataType::LONG)];
-        let verifier = StatsColumnVerifier::new(columns);
+        let verifier = StatsColumnVerifier::new(vec![(column_name!("col"), DataType::LONG)]);
         let result = verifier.verify(&[batch]);
         assert!(result.is_ok());
     }
@@ -168,8 +166,7 @@ mod tests {
             vec![None],
         );
 
-        let columns = vec![(column_name!("col"), DataType::LONG)];
-        let verifier = StatsColumnVerifier::new(columns);
+        let verifier = StatsColumnVerifier::new(vec![(column_name!("col"), DataType::LONG)]);
         let result = verifier.verify(&[batch1, batch2]);
 
         assert!(result.is_err());
@@ -204,8 +201,7 @@ mod tests {
             vec![None],
         );
 
-        let columns = vec![(column_name!("col"), DataType::LONG)];
-        let verifier = StatsColumnVerifier::new(columns);
+        let verifier = StatsColumnVerifier::new(vec![(column_name!("col"), DataType::LONG)]);
         assert!(verifier.verify(&[batch]).is_ok());
     }
 
@@ -220,12 +216,10 @@ mod tests {
             vec![None],
         );
 
-        let columns = vec![(column_name!("col"), DataType::LONG)];
-        let verifier = StatsColumnVerifier::new(columns);
+        let verifier = StatsColumnVerifier::new(vec![(column_name!("col"), DataType::LONG)]);
         let result = verifier.verify(&[batch]);
         assert!(matches!(result, Err(KernelError::StatsValidation(_))));
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("minValues"));
+        test_utils::assert_result_error_with_message(result, "minValues");
     }
 
     /// Creates test data with two columns (col_a, col_b) in stats, both LONG.

@@ -143,10 +143,8 @@ mod tests {
             } else {
                 let values: std::array::IntoIter<KernelResult<FileMeta>, 2> =
                     [Ok(file), Err(KernelError::generic("list failed"))].into_iter();
-                finish(
-                    MetricsIterator::<_, FileMeta>::new(operation_id, values, start),
-                    exhaust,
-                );
+                let metrics = MetricsIterator::<_, FileMeta>::new(operation_id, values, start);
+                finish(metrics, exhaust);
             }
         };
         assert!(reporter.events().is_empty());

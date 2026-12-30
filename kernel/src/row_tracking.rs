@@ -161,11 +161,10 @@ mod tests {
 
     impl<'a> GetData<'a> for MockGetData {
         fn get_long(&'a self, row_index: usize, field_name: &str) -> KernelResult<Option<i64>> {
-            if field_name == NUM_RECORDS {
-                Ok(self.num_records_values.get(row_index).copied().flatten())
-            } else {
-                Ok(None)
+            if field_name != NUM_RECORDS {
+                return Ok(None);
             }
+            Ok(self.num_records_values.get(row_index).copied().flatten())
         }
     }
 

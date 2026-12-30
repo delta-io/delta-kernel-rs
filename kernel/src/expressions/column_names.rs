@@ -129,11 +129,10 @@ impl ColumnName {
     /// assert_eq!(path.parent(), None);
     /// ```
     pub fn parent(&self) -> Option<ColumnName> {
-        if self.path.len() > 1 {
-            Some(ColumnName::new(&self.path[..self.path.len() - 1]))
-        } else {
-            None
+        if self.path.len() <= 1 {
+            return None;
         }
+        Some(ColumnName::new(&self.path[..self.path.len() - 1]))
     }
 
     /// Returns `true` if this column is `other` or an ancestor of `other`. The comparison ignores

@@ -5,6 +5,7 @@ use std::sync::Arc;
 #[cfg(feature = "declarative-plans")]
 use std::sync::Mutex;
 
+use itertools::Itertools;
 use rstest::rstest;
 use test_utils::{
     add_commit, assert_result_error_with_message, compacted_log_path_for_versions,
@@ -163,7 +164,6 @@ fn protocol_commit(min_reader_version: i32, min_writer_version: i32) -> String {
 fn json_batch_padding() -> String {
     (0..1024)
         .map(|i| txn_line(&format!("app{i}"), 0))
-        .collect::<Vec<_>>()
         .join("\n")
 }
 
@@ -286,10 +286,9 @@ impl ReplayExpectation {
         if let Some(last_manifest_commit) = &self.last_manifest_commit {
             assert_eq!(&resolution.last_manifest_commit, last_manifest_commit);
         }
-        if let Some(schema) = &self.schema {
-            let metadata = resolution.metadata.expect("replay should find Metadata");
-            assert_eq!(&metadata.parse_schema().unwrap(), schema.as_ref());
-        }
+        let Some(schema) = &self.schema else { return };
+        let metadata = resolution.metadata.expect("replay should find Metadata");
+        assert_eq!(&metadata.parse_schema().unwrap(), schema.as_ref());
     }
 }
 
@@ -1135,10 +1134,8 @@ async fn check_standalone_checkpoint_above_pointed_commit<E: Engine>(
         .check(resolution);
 
     let snapshot = Snapshot::builder_for(table_root).build(&engine).unwrap();
-    assert_result_error_with_message(
-        snapshot.latest_checkpoint_action(&engine),
-        "this log segment does not list that commit",
-    );
+    let result = snapshot.latest_checkpoint_action(&engine);
+    assert_result_error_with_message(result, "this log segment does not list that commit");
 }
 
 // A segment that ends on a checkpoint does not list the commit at that version, so a checkpoint
@@ -1314,10 +1311,8 @@ async fn latest_checkpoint_action_fails_without_commit_or_crc_at_checkpoint_vers
     let snapshot = Snapshot::builder_for(table_root).build(&engine).unwrap();
     assert_eq!(snapshot.version(), 1);
 
-    assert_result_error_with_message(
-        snapshot.latest_checkpoint_action(&engine),
-        "Table version 1 is missing",
-    );
+    let result = snapshot.latest_checkpoint_action(&engine);
+    assert_result_error_with_message(result, "Table version 1 is missing");
 }
 
 // Without a CRC, a replay miss makes `latest_checkpoint_action` follow the `lastManifestCommit` in

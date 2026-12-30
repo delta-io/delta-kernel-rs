@@ -1,0 +1,18 @@
+id: return-tuple
+valid:
+  - 'Ok((compute(), schema))'
+  - |
+    Ok((
+        schema,
+        other,
+    ))
+invalid:
+  - |
+    Ok((
+        dir, path, snapshot, engine as Arc<dyn Engine>,
+    ))
+  - |
+    Ok((
+        schema,
+        build(inputs),
+    ))

@@ -521,8 +521,7 @@ mod tests {
         #[case] build: Vec<RecordBatch>,
         #[case] expected_error: &str,
     ) {
-        let result = join_path_with_file(&probe, &build);
-        assert_result_error_with_message(result, expected_error);
+        assert_result_error_with_message(join_path_with_file(&probe, &build), expected_error);
     }
 
     #[test]

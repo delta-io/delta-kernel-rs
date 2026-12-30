@@ -1,0 +1,8 @@
+id: join-iterator
+valid:
+  - 'items.collect::<Vec<_>>() /* keep */ .join(", ")'
+  - 'slices.collect::<Vec<_>>().join(&0)'
+invalid:
+  - 'items.collect::<Vec<_>>().join(", ")'
+  - 'items.collect::<Vec<String>>().join(", ")'
+  - 'items.collect_vec().join(", ")'

@@ -87,18 +87,14 @@ mod tests {
 
     #[test]
     fn new_rejects_crc_ahead_of_snapshot() {
-        assert_result_error_with_message(
-            SnapshotCrc::try_new(Some(crc_at(6)), 5, None),
-            "is ahead of snapshot version",
-        );
+        let result = SnapshotCrc::try_new(Some(crc_at(6)), 5, None);
+        assert_result_error_with_message(result, "is ahead of snapshot version");
     }
 
     #[test]
     fn new_rejects_crc_below_checkpoint() {
-        assert_result_error_with_message(
-            SnapshotCrc::try_new(Some(crc_at(2)), 5, Some(3)),
-            "is below checkpoint version",
-        );
+        let result = SnapshotCrc::try_new(Some(crc_at(2)), 5, Some(3));
+        assert_result_error_with_message(result, "is below checkpoint version");
     }
 
     #[test]

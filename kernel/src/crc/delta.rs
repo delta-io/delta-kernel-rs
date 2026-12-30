@@ -277,17 +277,15 @@ mod tests {
     }
 
     fn dm_entry(domain: &str, config: &str) -> (String, DomainMetadata) {
-        (
-            domain.to_string(),
-            DomainMetadata::new(domain.to_string(), config.to_string()),
-        )
+        let key = domain.to_string();
+        let metadata = DomainMetadata::new(domain.to_string(), config.to_string());
+        (key, metadata)
     }
 
     fn dm_remove_entry(domain: &str, config: &str) -> (String, DomainMetadata) {
-        (
-            domain.to_string(),
-            DomainMetadata::remove(domain.to_string(), config.to_string()),
-        )
+        let key = domain.to_string();
+        let metadata = DomainMetadata::remove(domain.to_string(), config.to_string());
+        (key, metadata)
     }
 
     fn txn_entry(
@@ -295,10 +293,9 @@ mod tests {
         version: i64,
         last_updated: Option<i64>,
     ) -> (String, SetTransaction) {
-        (
-            app_id.to_string(),
-            SetTransaction::new(app_id.to_string(), version, last_updated),
-        )
+        let key = app_id.to_string();
+        let txn = SetTransaction::new(app_id.to_string(), version, last_updated);
+        (key, txn)
     }
 
     fn seed_dm_map() -> HashMap<String, DomainMetadata> {
@@ -841,8 +838,7 @@ mod tests {
         let delta = write_delta_with_histograms(add, remove);
         let crc = base_crc_with_histogram(base).apply(delta, 1);
 
-        let stats = crc.file_stats().unwrap();
-        let hist = stats.file_size_histogram().unwrap();
+        let hist = crc.file_stats().unwrap().file_size_histogram().unwrap();
         for &(bin, count, bytes) in expected_bins {
             assert_eq!(hist.file_counts[bin], count, "file_counts[{bin}]");
             assert_eq!(hist.total_bytes[bin], bytes, "total_bytes[{bin}]");
@@ -903,8 +899,7 @@ mod tests {
             ..Default::default()
         };
         let crc = delta.into_complete_crc(0).unwrap();
-        let stats = crc.file_stats().unwrap();
-        let hist = stats.file_size_histogram().unwrap();
+        let hist = crc.file_stats().unwrap().file_size_histogram().unwrap();
         assert_eq!(hist.file_counts[0], 2);
         assert_eq!(hist.total_bytes[0], 1500);
     }

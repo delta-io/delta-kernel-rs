@@ -57,9 +57,8 @@ impl MeteredJsonHandler {
     ) -> KernelResult<FileDataReadResultIterator> {
         let mut trace = JsonReadTrace::new(files);
         let inner = result.inspect_err(|_| {
-            if let Some(trace) = &mut trace {
-                trace.finish("failure");
-            }
+            let Some(trace) = &mut trace else { return };
+            trace.finish("failure");
         })?;
         let num_files = files.len() as u64;
         let bytes_read = files.iter().map(|f| f.size).sum();
@@ -70,11 +69,10 @@ impl MeteredJsonHandler {
             bytes_read,
             emit_json_read_completed,
         );
-        if let Some(trace) = trace {
-            Ok(Box::new(TracedJsonRead { inner, trace }))
-        } else {
-            Ok(Box::new(inner))
-        }
+        let Some(trace) = trace else {
+            return Ok(Box::new(inner));
+        };
+        Ok(Box::new(TracedJsonRead { inner, trace }))
     }
 }
 
@@ -141,10 +139,9 @@ impl JsonReadTrace {
         if files.is_empty() || !tracing::level_enabled!(Level::DEBUG) {
             return None;
         }
-        Some(Self {
-            paths: files.iter().map(|file| file.location.clone()).collect(),
-            dispatch: tracing::dispatcher::get_default(Clone::clone),
-        })
+        let paths = files.iter().map(|file| file.location.clone()).collect();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        Some(Self { paths, dispatch })
     }
 
     fn finish(&mut self, outcome: &'static str) {
@@ -186,8 +183,9 @@ impl<I: Iterator<Item = KernelResult<Box<dyn EngineData>>>> Iterator for TracedJ
 mod tests {
     use std::sync::Arc;
 
+    use itertools::Itertools;
     use rstest::rstest;
-    use test_utils::JsonReadCapture;
+    use test_utils::{JsonReadCapture, assert_result_error_with_message};
     use url::Url;
 
     use super::*;
@@ -327,10 +325,7 @@ mod tests {
                 consume();
             }
         }
-        let paths = files
-            .iter()
-            .map(|file| file.location.clone())
-            .collect::<Vec<_>>();
+        let paths = files.iter().map(|file| file.location.clone()).collect_vec();
         assert_eq!(capture.requested_paths(), paths);
         assert_eq!(
             capture.successful_paths().len(),
@@ -473,12 +468,7 @@ mod tests {
         // THEN: The result and the event distinguish empty files from failed writes.
         match write_size {
             Some(size) => assert_eq!(result.unwrap(), size),
-            None => assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("does not support writes")
-            ),
+            None => assert_result_error_with_message(result, "does not support writes"),
         }
         let events = reporter.events();
         let [MetricEvent::JsonWriteCompleted(write)] = events.as_slice() else {

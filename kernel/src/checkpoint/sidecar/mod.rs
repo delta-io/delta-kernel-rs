@@ -158,7 +158,7 @@ pub(super) struct SidecarSplitter {
 }
 
 impl SidecarSplitter {
-    pub(super) fn new(
+    pub(super) fn try_new(
         checkpoint_data_iterator: ActionReconciliationIterator,
         eval_handler: &dyn EvaluationHandler,
         checkpoint_data_schema: SchemaRef,
@@ -255,7 +255,7 @@ impl SidecarSplitter {
         checkpoint_data_schema: SchemaRef,
         metrics: CheckpointMetrics,
     ) -> KernelResult<Arc<Mutex<Self>>> {
-        Self::new(
+        Self::try_new(
             checkpoint_data_iterator,
             eval_handler,
             checkpoint_data_schema,
@@ -315,7 +315,7 @@ pub(super) struct SingleSidecarDataIterator {
 }
 
 impl SingleSidecarDataIterator {
-    pub(super) fn new(
+    pub(super) fn try_new(
         splitter: Arc<Mutex<SidecarSplitter>>,
         max_file_actions_hint: usize,
     ) -> KernelResult<Self> {

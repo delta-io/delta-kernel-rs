@@ -207,11 +207,8 @@ impl<E: TaskExecutor> DefaultParquetHandler<E> {
         let stats = collect_stats(record_batch, stats_columns, physical_schema)?;
 
         let options = data_file_writer_options(&record_batch.schema(), physical_schema)?;
-        let buffer = to_parquet_bytes(
-            record_batch.schema(),
-            options,
-            std::iter::once(Ok(record_batch.clone())),
-        )?;
+        let schema = record_batch.schema();
+        let buffer = to_parquet_bytes(schema, options, std::iter::once(Ok(record_batch.clone())))?;
 
         let size: u64 = buffer
             .len()
@@ -345,11 +342,8 @@ impl<E: TaskExecutor> ParquetHandler for DefaultParquetHandler<E> {
             self.buffer_size.get(),
             self.batch_size.get(),
         );
-        super::stream_future_to_cancellable_iter(
-            self.task_executor.clone(),
-            future,
-            cancellation_token,
-        )
+        let task_executor = self.task_executor.clone();
+        super::stream_future_to_cancellable_iter(task_executor, future, cancellation_token)
     }
 
     /// Writes engine data to a Parquet file at the specified location.
@@ -394,8 +388,7 @@ impl<E: TaskExecutor> ParquetHandler for DefaultParquetHandler<E> {
 
             // Write remaining batches
             for result in data {
-                let engine_data = result?;
-                let arrow_data = ArrowEngineData::try_from_engine_data(engine_data)?;
+                let arrow_data = ArrowEngineData::try_from_engine_data(result?)?;
                 let batch: RecordBatch = (*arrow_data).into();
                 writer.write(&batch).await?;
             }
@@ -1346,10 +1339,8 @@ mod tests {
             size: file_size,
         };
 
-        let handler = DefaultParquetHandler::new(
-            Arc::new(LocalFileSystem::new()),
-            Arc::new(TokioBackgroundExecutor::new()),
-        );
+        let store = Arc::new(LocalFileSystem::new());
+        let handler = DefaultParquetHandler::new(store, Arc::new(TokioBackgroundExecutor::new()));
 
         let footer = handler.read_parquet_footer(&file_meta).unwrap();
         assert_eq!(
@@ -2187,9 +2178,7 @@ mod tests {
         let reader = ParquetObjectReader::new(store, path);
         let builder = ParquetRecordBatchStreamBuilder::new(reader).await.unwrap();
         let kv = builder.metadata().file_metadata().key_value_metadata();
-        let has = kv
-            .map(|kv| kv.iter().any(|e| e.key == ARROW_SCHEMA_META_KEY))
-            .unwrap_or(false);
+        let has = kv.is_some_and(|kv| kv.iter().any(|e| e.key == ARROW_SCHEMA_META_KEY));
         assert!(
             !has,
             "Parquet file should not contain embedded Arrow schema metadata"
@@ -2254,10 +2243,8 @@ mod tests {
     // (the matching `SyncParquetHandler` invocations live in `engine/sync/parquet.rs`).
 
     fn default_parquet_handler() -> DefaultParquetHandler<TokioBackgroundExecutor> {
-        DefaultParquetHandler::new(
-            Arc::new(LocalFileSystem::new()),
-            Arc::new(TokioBackgroundExecutor::new()),
-        )
+        let store = Arc::new(LocalFileSystem::new());
+        DefaultParquetHandler::new(store, Arc::new(TokioBackgroundExecutor::new()))
     }
 
     #[test]

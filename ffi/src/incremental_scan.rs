@@ -307,8 +307,7 @@ fn incremental_scan_stream_into_summary_impl(
     let inner = lock_stream(stream)?
         .take()
         .ok_or_else(|| KernelError::generic("incremental scan stream was already consumed"))?;
-    let summary = inner.into_summary()?;
-    Ok(Arc::new(summary).into())
+    Ok(Arc::new(inner.into_summary()?).into())
 }
 
 fn lock_stream(
@@ -1073,9 +1072,8 @@ mod tests {
             .unwrap();
         }
 
-        let executor = Arc::new(TokioMultiThreadExecutor::new(
-            tokio::runtime::Handle::current(),
-        ));
+        let handle = tokio::runtime::Handle::current();
+        let executor = Arc::new(TokioMultiThreadExecutor::new(handle));
         let engine = engine_to_handle(
             Arc::new(
                 DefaultEngineBuilder::new(storage.clone())

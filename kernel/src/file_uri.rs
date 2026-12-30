@@ -485,8 +485,7 @@ mod tests {
     #[case::query("s3://bucket/table/?token=x")]
     #[case::fragment("s3://bucket/table/#f")]
     fn test_resolve_file_uri_against_root_with_query_or_fragment(#[case] root: &str) {
-        let root = Url::parse(root).unwrap();
-        let err = resolve_file_uri(&root, "_files/a.png")
+        let err = resolve_file_uri(&Url::parse(root).unwrap(), "_files/a.png")
             .unwrap_err()
             .to_string();
         assert!(err.contains("query or fragment"), "{err}");

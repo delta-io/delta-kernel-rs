@@ -91,8 +91,7 @@ pub unsafe extern "C" fn get_snapshot_builder(
     let engine_arc = unsafe { engine.clone_as_arc() };
     let result = catch_panic(|| {
         let url = unsafe { unwrap_and_parse_path_as_url(path) }?;
-        let source = FfiSnapshotBuilderSource::TableRoot(url);
-        make_snapshot_builder(source, engine_arc)
+        make_snapshot_builder(FfiSnapshotBuilderSource::TableRoot(url), engine_arc)
     });
     unsafe { result.into_extern_result(&engine_ref) }
 }
@@ -116,10 +115,8 @@ pub unsafe extern "C" fn get_snapshot_builder_from(
     let engine_arc = unsafe { engine.clone_as_arc() };
     let snapshot_arc = unsafe { prev_snapshot.clone_as_arc() };
     let result = catch_panic(|| {
-        make_snapshot_builder(
-            FfiSnapshotBuilderSource::ExistingSnapshot(snapshot_arc),
-            engine_arc,
-        )
+        let source = FfiSnapshotBuilderSource::ExistingSnapshot(snapshot_arc);
+        make_snapshot_builder(source, engine_arc)
     });
     unsafe { result.into_extern_result(&engine_ref) }
 }

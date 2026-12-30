@@ -577,11 +577,8 @@ impl StateInfo {
                     .filter(|(logical_f, _)| partition_columns.contains(logical_f.name()))
                     .map(|(_, physical_f)| physical_f.clone())
                     .collect();
-                if partition_fields.is_empty() {
-                    None
-                } else {
-                    Some(Arc::new(StructType::new_unchecked(partition_fields)))
-                }
+                (!partition_fields.is_empty())
+                    .then(|| Arc::new(StructType::new_unchecked(partition_fields)))
             } else {
                 None
             };
@@ -618,12 +615,9 @@ impl StateInfo {
             predicate_partition_schema
         };
 
-        let transform_spec =
-            if !transform_spec.is_empty() || column_mapping_mode != ColumnMappingMode::None {
-                Some(Arc::new(transform_spec))
-            } else {
-                None
-            };
+        let transform_spec = (!transform_spec.is_empty()
+            || column_mapping_mode != ColumnMappingMode::None)
+            .then(|| Arc::new(transform_spec));
 
         Ok(StateInfo {
             logical_schema: logical_read_schema,
@@ -954,13 +948,10 @@ pub(crate) mod tests {
         assert_eq!(transform_spec.len(), expected_transform_count);
 
         if !requested_row_indexes {
-            // ensure we have a drop transform if we didn't request row indexes
-            match &transform_spec[0] {
-                FieldTransformSpec::StaticDrop { field_name } => {
-                    assert_eq!(field_name, expected_row_index_name);
-                }
-                _ => panic!("Expected StaticDrop transform"),
-            }
+            let FieldTransformSpec::StaticDrop { field_name } = &transform_spec[0] else {
+                panic!("Expected StaticDrop transform");
+            };
+            assert_eq!(field_name, expected_row_index_name);
         }
 
         match &transform_spec[generate_offset] {
@@ -1102,14 +1093,10 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        // Should have a physical predicate
-        match &state_info.physical_predicate {
-            PhysicalPredicate::Some(_pred, schema) => {
-                // Physical predicate exists
-                assert_eq!(schema.fields().len(), 1); // Only "value" is referenced
-            }
-            _ => panic!("Expected PhysicalPredicate::Some"),
-        }
+        let PhysicalPredicate::Some(_, schema) = &state_info.physical_predicate else {
+            panic!("Expected PhysicalPredicate::Some");
+        };
+        assert_eq!(schema.fields().len(), 1); // Only "value" is referenced
     }
 
     #[test]
@@ -1540,22 +1527,21 @@ pub(crate) mod tests {
         let min_values = stats_schema
             .field(MIN_VALUES)
             .expect("should have minValues");
-        if let DataType::Struct(inner) = min_values.data_type() {
-            assert!(
-                inner.field("value").is_some(),
-                "minValues should have 'value' (requested)"
-            );
-            assert!(
-                inner.field("extra").is_some(),
-                "minValues should have 'extra' (from predicate)"
-            );
-            assert!(
-                inner.field("id").is_none(),
-                "minValues should not have 'id' (neither requested nor in predicate)"
-            );
-        } else {
+        let DataType::Struct(inner) = min_values.data_type() else {
             panic!("minValues should be a struct");
-        }
+        };
+        assert!(
+            inner.field("value").is_some(),
+            "minValues should have 'value' (requested)"
+        );
+        assert!(
+            inner.field("extra").is_some(),
+            "minValues should have 'extra' (from predicate)"
+        );
+        assert!(
+            inner.field("id").is_none(),
+            "minValues should not have 'id' (neither requested nor in predicate)"
+        );
     }
 
     #[test]
@@ -1590,18 +1576,17 @@ pub(crate) mod tests {
         let min_values = stats_schema
             .field(MIN_VALUES)
             .expect("should have minValues");
-        if let DataType::Struct(inner) = min_values.data_type() {
-            assert!(
-                inner.field("value").is_some(),
-                "minValues should have 'value'"
-            );
-            assert!(
-                inner.field("id").is_none(),
-                "minValues should not have 'id'"
-            );
-        } else {
+        let DataType::Struct(inner) = min_values.data_type() else {
             panic!("minValues should be a struct");
-        }
+        };
+        assert!(
+            inner.field("value").is_some(),
+            "minValues should have 'value'"
+        );
+        assert!(
+            inner.field("id").is_none(),
+            "minValues should not have 'id'"
+        );
     }
 
     #[test]
@@ -1848,16 +1833,15 @@ pub(crate) mod tests {
                     let present = included[index]
                         && (stat_name == NULL_COUNT || index == 0 || geometry_min_max);
                     assert_eq!(field.is_some(), present, "{path}");
-                    if let Some(field) = field {
-                        let expected = if stat_name == NULL_COUNT {
-                            &DataType::LONG
-                        } else {
-                            data_type
-                        };
-                        assert_eq!(field.data_type(), expected, "{path}");
-                        assert!(field.is_nullable());
-                        assert!(field.metadata.is_empty());
-                    }
+                    let Some(field) = field else { continue };
+                    let expected = if stat_name == NULL_COUNT {
+                        &DataType::LONG
+                    } else {
+                        data_type
+                    };
+                    assert_eq!(field.data_type(), expected, "{path}");
+                    assert!(field.is_nullable());
+                    assert!(field.metadata.is_empty());
                 }
             }
         }

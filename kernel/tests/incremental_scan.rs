@@ -28,6 +28,7 @@ use delta_kernel::schema::{StructType, schema_ref};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{Engine, Snapshot, SnapshotRef};
+use itertools::Itertools;
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use test_utils::delta_kernel_default_engine::json::DefaultJsonHandler;
@@ -444,9 +445,8 @@ async fn missing_commit_file_surfaces_error_during_iteration()
     let item = stream
         .next()
         .expect("stream should yield an error item before exhausting");
-    let err = match item {
-        Ok(_) => panic!("expected FileNotFound from the stream, got an Ok batch"),
-        Err(e) => e,
+    let Err(err) = item else {
+        panic!("expected FileNotFound from the stream, got an Ok batch")
     };
     assert!(
         matches!(err, delta_kernel::KernelError::FileNotFound(_)),
@@ -687,10 +687,7 @@ async fn streaming_yields_batches_newest_first_skipping_cancelled_commits()
         .build(engine.as_ref())?
         .expect("expected Some(stream)");
 
-    let mut batches: Vec<delta_kernel::engine_data::FilteredEngineData> = Vec::new();
-    for item in stream.by_ref() {
-        batches.push(item?);
-    }
+    let batches: Vec<_> = Itertools::try_collect(stream.by_ref())?;
 
     // v4 produced the live add(C); v3 had only Removes (no add item);
     // v2 and v1 had their adds cancelled by v3 (no add items). So exactly one batch.

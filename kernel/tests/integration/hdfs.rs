@@ -26,8 +26,7 @@ async fn write_local_path_to_hdfs(
         let entry = entry?;
         let path = entry.path();
 
-        let relative_path = path.strip_prefix(local_path)?;
-        let destination = remote_path.join(relative_path);
+        let destination = remote_path.join(path.strip_prefix(local_path)?);
 
         if path.is_file() {
             let bytes = fs::read(path)?;

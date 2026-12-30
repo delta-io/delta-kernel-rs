@@ -181,14 +181,13 @@ fn require_matching_field_order(source: &Fields, target: &Fields) -> KernelResul
 }
 
 fn missing_void_array(field: &Field, len: usize) -> KernelResult<ArrayRef> {
-    if field.data_type() == &DataType::Null {
-        Ok(new_null_array(field.data_type(), len))
-    } else {
-        Err(KernelError::generic(format!(
+    if field.data_type() != &DataType::Null {
+        return Err(KernelError::generic(format!(
             "Expected data is missing non-void field '{}'",
             field.name()
-        )))
+        )));
     }
+    Ok(new_null_array(field.data_type(), len))
 }
 
 fn require_same_nullability(context: &str, source: &Field, target: &Field) -> KernelResult<()> {
@@ -251,10 +250,8 @@ fn is_file_not_found_error(error: &KernelError) -> bool {
     match error {
         KernelError::FileNotFound(_) => true,
         KernelError::ObjectStore(error) => source_is_not_found(error),
-        KernelError::Arrow(delta_kernel::arrow::error::ArrowError::ExternalError(source)) => {
-            source_is_not_found(source.as_ref())
-        }
-        KernelError::Parquet(delta_kernel::parquet::errors::ParquetError::External(source)) => {
+        KernelError::Arrow(delta_kernel::arrow::error::ArrowError::ExternalError(source))
+        | KernelError::Parquet(delta_kernel::parquet::errors::ParquetError::External(source)) => {
             source_is_not_found(source.as_ref())
         }
         _ => false,
@@ -280,8 +277,7 @@ fn expected_error_matches(expected: &ExpectedError, actual: &KernelError) -> boo
         (
             "DELTA_TRUNCATED_TRANSACTION_LOG",
             KernelError::EmptyLog | KernelError::MissingVersion(_) | KernelError::FileNotFound(_),
-        ) => true,
-        ("DELTA_LOG_FILE_NOT_FOUND", KernelError::FileNotFound(_)) => true,
+        ) | ("DELTA_LOG_FILE_NOT_FOUND", KernelError::FileNotFound(_)) => true,
         (
             "DELTA_LOG_FILE_NOT_FOUND" | "DELTA_TABLE_RESTORE_VERSION_INVALID",
             KernelError::Generic(message),
@@ -291,8 +287,7 @@ fn expected_error_matches(expected: &ExpectedError, actual: &KernelError) -> boo
             KernelError::LogTailVersionsNotContiguous { .. }
             | KernelError::CommitVersionGap { .. }
             | KernelError::MissingVersion(_),
-        ) => true,
-        ("ColumnMappingUnsupportedException", KernelError::InvalidColumnMappingMode(_)) => true,
+        ) | ("ColumnMappingUnsupportedException", KernelError::InvalidColumnMappingMode(_)) => true,
         ("COLUMN_ALREADY_EXISTS", KernelError::Schema(message)) => {
             message.starts_with("Duplicate field name (case-insensitive):")
         }
@@ -379,18 +374,17 @@ fn validate_expected_error(
         delta_kernel::Error::Kernel(kernel) => expected_error_matches(expected, kernel),
         _ => false,
     };
-    if matches {
-        debug!(
-            "Got expected error '{}' with message: {:?}\nKernel error: {}",
-            expected.error_code, expected.error_message, actual
-        );
-        Ok(())
-    } else {
-        Err(format!(
+    if !matches {
+        return Err(format!(
             "Expected error category '{}', got: {actual}",
             expected.error_code
-        ))
+        ));
     }
+    debug!(
+        "Got expected error '{}' with message: {:?}\nKernel error: {}",
+        expected.error_code, expected.error_message, actual
+    );
+    Ok(())
 }
 
 /// Read expected data from parquet files in expected_dir/expected_data/.
@@ -413,11 +407,7 @@ fn read_expected_data(expected_dir: &Path) -> KernelResult<RecordBatch, String> 
                 return None;
             }
 
-            if path.extension()?.to_str()? == "parquet" {
-                Some(path)
-            } else {
-                None
-            }
+            (path.extension()?.to_str()? == "parquet").then_some(path)
         })
         .collect_vec();
 

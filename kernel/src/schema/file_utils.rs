@@ -140,7 +140,7 @@ mod tests {
         true
     )]
     #[case::struct_with_file_key(
-        MapType::new(DataType::from(schema! { nullable "f": (DataType::file_type()) }),
+        MapType::new(schema! { nullable "f": (DataType::file_type()) },
                      DataType::STRING, true).into(),
         true
     )]
@@ -225,9 +225,7 @@ mod tests {
     ))]
     fn file_paths_reject_file_in_map_key(#[case] map: MapType) {
         let schema = StructType::new_unchecked([StructField::nullable("m", map)]);
-        assert_result_error_with_message(
-            super::FilePaths::from_schema(&schema),
-            "A map key type must not contain a `file`",
-        );
+        let result = super::FilePaths::from_schema(&schema);
+        assert_result_error_with_message(result, "A map key type must not contain a `file`");
     }
 }

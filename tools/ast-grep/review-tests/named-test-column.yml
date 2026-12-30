@@ -1,0 +1,10 @@
+id: named-test-column
+valid:
+  - 'fn prod() { b.column_by_name("id").expect("id column").as_any().downcast_ref::<Int32Array>().expect("id is int32"); }'
+  - '#[cfg(feature = "test-utils")] fn helper() { b.column_by_name("id").expect("id column").as_any().downcast_ref::<Int32Array>().expect("id is int32"); }'
+  - '#[test] fn check() { b.column_by_name(name).expect("renamed column").as_any().downcast_ref::<StringArray>().expect("string"); }'
+  - '#[test] fn check() { b.column_by_name(name).unwrap_or_else(|| panic!("schema changed")).as_any().downcast_ref::<StringArray>().unwrap_or_else(|| panic!("wrong schema")); }'
+invalid:
+  - '#[test] fn check() { b.column_by_name("id").expect("id column").as_any().downcast_ref::<Int32Array>().expect("id is int32"); }'
+  - '#[cfg(test)] mod tests { fn helper() { b.column_by_name(col).unwrap_or_else(|| panic!("field ''{col}'' not found")).as_any().downcast_ref::<BooleanArray>().unwrap_or_else(|| panic!("field ''{col}'' is not an Int64Array")); } }'
+  - '#[tokio::test] async fn check() { b.column_by_name(name).unwrap_or_else(|| panic!("batch should have column ''{name}''")).as_any().downcast_ref::<StructArray>().unwrap_or_else(|| panic!("column ''{name}'' should be a StructArray")); }'

@@ -1082,10 +1082,8 @@ mod apply_schema_validation_tests {
         )
         .unwrap();
 
-        assert_result_error_with_message(
-            apply_schema_to_struct(&input_array, &target_schema),
-            "conflicts with",
-        );
+        let result = apply_schema_to_struct(&input_array, &target_schema);
+        assert_result_error_with_message(result, "conflicts with");
     }
 
     // === Nested-id propagation tests ===
@@ -1226,11 +1224,8 @@ mod apply_schema_validation_tests {
             true,
         )
         .with_metadata(value_metadata);
-        let entries_field = ArrowField::new(
-            "custom_entries",
-            ArrowDataType::Struct(vec![key_field, value_field].into()),
-            false,
-        );
+        let entries_type = ArrowDataType::Struct(vec![key_field, value_field].into());
+        let entries_field = ArrowField::new("custom_entries", entries_type, false);
         let array_in_map_field = ArrowField::new(
             "array_in_map",
             ArrowDataType::Map(Arc::new(entries_field), false),
@@ -1349,7 +1344,7 @@ mod file_tests {
             Arc::new(file) as ArrayRef,
         )]);
 
-        let batch = apply_schema(&data, &DataType::Struct(Box::new(schema))).unwrap();
+        let batch = apply_schema(&data, &DataType::from(schema)).unwrap();
 
         assert_canonical(batch.column(0).as_struct());
     }
@@ -1358,12 +1353,8 @@ mod file_tests {
     #[test]
     fn test_apply_schema_to_file_in_list() {
         let file = reversed_file();
-        let list = ListArray::new(
-            Arc::new(ArrowField::new("element", file.data_type().clone(), true)),
-            OffsetBuffer::from_lengths([2]),
-            Arc::new(file),
-            None,
-        );
+        let item = Arc::new(ArrowField::new("element", file.data_type().clone(), true));
+        let list = ListArray::new(item, OffsetBuffer::from_lengths([2]), Arc::new(file), None);
         let schema = StructType::new_unchecked([StructField::nullable(
             "a",
             ArrayType::new(DataType::file_type(), true),
@@ -1373,7 +1364,7 @@ mod file_tests {
             Arc::new(list) as ArrayRef,
         )]);
 
-        let batch = apply_schema(&data, &DataType::Struct(Box::new(schema))).unwrap();
+        let batch = apply_schema(&data, &DataType::from(schema)).unwrap();
 
         assert_canonical(batch.column(0).as_list::<i32>().values().as_struct());
     }
@@ -1418,7 +1409,7 @@ mod file_tests {
     fn test_apply_schema_to_file_in_map() {
         let (data, schema) = map_column(Arc::new(reversed_file()), DataType::file_type());
 
-        let batch = apply_schema(&data, &DataType::Struct(Box::new(schema))).unwrap();
+        let batch = apply_schema(&data, &DataType::from(schema)).unwrap();
 
         assert_canonical(batch.column(0).as_map().values().as_struct());
     }
@@ -1427,18 +1418,14 @@ mod file_tests {
     #[test]
     fn test_apply_schema_to_file_in_list_in_map() {
         let file = reversed_file();
-        let list = ListArray::new(
-            Arc::new(ArrowField::new("element", file.data_type().clone(), true)),
-            OffsetBuffer::from_lengths([2]),
-            Arc::new(file),
-            None,
-        );
+        let item = Arc::new(ArrowField::new("element", file.data_type().clone(), true));
+        let list = ListArray::new(item, OffsetBuffer::from_lengths([2]), Arc::new(file), None);
         let (data, schema) = map_column(
             Arc::new(list),
             ArrayType::new(DataType::file_type(), true).into(),
         );
 
-        let batch = apply_schema(&data, &DataType::Struct(Box::new(schema))).unwrap();
+        let batch = apply_schema(&data, &DataType::from(schema)).unwrap();
 
         let list = batch.column(0).as_map().values().as_list::<i32>();
         assert_canonical(list.values().as_struct());

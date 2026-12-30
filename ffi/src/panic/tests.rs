@@ -129,11 +129,10 @@ mod plan_based {
     async fn planning_succeeds_after_panic(#[case] panic_stage: u8, #[case] expected: &str) {
         let store = Arc::new(InMemory::new());
         let root = "memory:///";
-        let actions = vec![
+        let commit = actions_to_string(vec![
             TestAction::Metadata,
             TestAction::Add("part-1.parquet".into()),
-        ];
-        let commit = actions_to_string(actions);
+        ]);
         add_commit(root, store.as_ref(), 0, commit).await.unwrap();
         let external = Arc::new(PanicOnceEngine {
             inner: Arc::new(PlanBasedEngine::new(

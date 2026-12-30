@@ -327,6 +327,7 @@ mod tests {
     use delta_kernel::KernelResult;
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel_default_engine::DefaultEngineBuilder;
+    use itertools::Itertools;
     use rstest::rstest;
     use serde_json::json;
     use test_utils::add_commit;
@@ -467,12 +468,10 @@ mod tests {
         let res = ok_or_panic(get_domain_metadata_helper(domain1));
         assert!(res.is_none());
 
-        let domain2 = "domain2";
-        let res = ok_or_panic(get_domain_metadata_helper(domain2));
+        let res = ok_or_panic(get_domain_metadata_helper("domain2"));
         assert_eq!(recover_string(res.unwrap()), "domain2_commit1");
 
-        let domain3 = "delta.domain3";
-        let res = get_domain_metadata_helper(domain3);
+        let res = get_domain_metadata_helper("delta.domain3");
         assert_extern_result_error_with_message(
             res,
             FFIKernelError::GenericError,
@@ -591,11 +590,7 @@ mod tests {
     }
 
     fn join_actions(actions: &[serde_json::Value]) -> String {
-        actions
-            .iter()
-            .map(|j| j.to_string())
-            .collect::<Vec<_>>()
-            .join("\n")
+        actions.iter().join("\n")
     }
 
     /// One visited clustering column: `(logical, physical, type_descriptor)`.

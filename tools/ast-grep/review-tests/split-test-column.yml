@@ -1,0 +1,9 @@
+id: split-test-column
+valid:
+  - 'fn prod() { let id = b.column_by_name("id").unwrap(); let id = id.as_any().downcast_ref::<Int32Array>().unwrap(); }'
+  - '#[cfg(feature = "test-utils")] fn helper() { let id = b.column_by_name("id").unwrap(); let id = id.as_any().downcast_ref::<Int32Array>().unwrap(); }'
+  - '#[test] fn check() { let col = b.column_by_name("id").unwrap(); let id = col.as_any().downcast_ref::<Int32Array>().unwrap(); }'
+  - '#[test] fn check() { let id = b.column_by_name("id").expect("missing row ID"); let id = id.as_any().downcast_ref::<Int32Array>().unwrap(); }'
+invalid:
+  - '#[test] fn check() { let id = b.column_by_name("id").unwrap(); let id = id.as_any().downcast_ref::<Int32Array>().unwrap(); }'
+  - '#[cfg(test)] mod tests { fn helper() { let s = b.column_by_name("s").expect("struct column"); let s = s.as_any().downcast_ref::<StructArray>().expect("struct"); } }'

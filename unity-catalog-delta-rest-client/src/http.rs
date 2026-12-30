@@ -89,21 +89,19 @@ pub async fn handle_response<T>(response: Response) -> Result<T>
 where
     T: serde::de::DeserializeOwned,
 {
-    if response.status().is_success() {
-        response.json::<T>().await.map_err(Error::from)
-    } else {
-        Err(error_from_response(response).await)
+    if !response.status().is_success() {
+        return Err(error_from_response(response).await);
     }
+    response.json::<T>().await.map_err(Error::from)
 }
 
 /// Handle a response that carries no body (or a body the caller ignores). Preserves the server's
 /// error message on failure without decoding the success body.
 pub async fn handle_empty_response(response: Response) -> Result<()> {
-    if response.status().is_success() {
-        Ok(())
-    } else {
-        Err(error_from_response(response).await)
+    if !response.status().is_success() {
+        return Err(error_from_response(response).await);
     }
+    Ok(())
 }
 
 /// Build an error from a non-success response, preserving the server's body and mapping

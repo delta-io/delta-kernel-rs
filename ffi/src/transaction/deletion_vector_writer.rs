@@ -1008,12 +1008,9 @@ mod tests {
                 .put(&object_path, bytes.clone().into())
                 .await
                 .map_err(KernelError::from)?;
-            adds.push((
-                path,
-                bytes.len() as i64,
-                1_000_000,
-                Some(batch.num_rows() as i64),
-            ));
+            let size = bytes.len() as i64;
+            let num_rows = Some(batch.num_rows() as i64);
+            adds.push((path, size, 1_000_000, num_rows));
             original_files.push((object_path, bytes));
         }
         initial.stage_file_additions(test_utils::create_add_files_metadata(

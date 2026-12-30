@@ -17,6 +17,7 @@ use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::scan::StatsOptions;
 use delta_kernel::schema::schema_ref;
 use delta_kernel::table_features::ColumnMappingMode;
+use itertools::Itertools;
 use rstest::rstest;
 use serde_json::json;
 use test_utils::rstest_reuse::apply;
@@ -170,11 +171,7 @@ fn scan_metadata_with_stats_columns_kernel_written(
         .build()
         .unwrap();
 
-    let scan_metadata_results: Vec<_> = scan
-        .scan_metadata(&engine)
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+    let scan_metadata_results: Vec<_> = scan.scan_metadata(&engine).unwrap().try_collect().unwrap();
 
     assert!(
         !scan_metadata_results.is_empty(),
@@ -414,12 +411,10 @@ async fn checkpoint_stats_diagnostic_for_predicate_free_listing(
     let typed = get_column!(add, STATS_PARSED, StructArray);
     for stat in [MIN_VALUES, MAX_VALUES] {
         assert_eq!(bounded_json[stat]["requested_key"], 4);
-        let fields = get_column!(typed, stat, StructArray);
-        let leaf = fields.column_by_name("requested_key");
+        let leaf = get_column!(typed, stat, StructArray).column_by_name("requested_key");
         assert_eq!(leaf.is_some(), has_typed_bound);
-        if let Some(leaf) = leaf {
-            assert!(leaf.is_null(null_row));
-        }
+        let Some(leaf) = leaf else { continue };
+        assert!(leaf.is_null(null_row));
     }
 
     // WHEN: a connector requests structured bounds for later pruning without pushing a predicate.
@@ -529,10 +524,9 @@ fn checkpoint_stats_diagnostic_reports_json_fallback_when_stats_columns_are_abse
         .build_in(&helper)
         .unwrap();
     let engine = table.engine();
-    let snapshot = Snapshot::builder_for(table.table_root())
+    let scan = Snapshot::builder_for(table.table_root())
         .build(&engine)
-        .unwrap();
-    let scan = snapshot
+        .unwrap()
         .scan_builder()
         .with_stats(StatsOptions::all_struct())
         .build()

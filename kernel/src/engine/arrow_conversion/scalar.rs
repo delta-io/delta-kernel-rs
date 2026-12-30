@@ -467,8 +467,7 @@ mod tests {
     #[test]
     fn test_extract_primitive_scalar_null_struct_returns_error() {
         let fields = Fields::from(vec![Field::new("a", ArrowDataType::Int32, false)]);
-        let array = StructArray::new_null(fields, 1);
-        let result = extract_primitive_scalar(&array, 0);
+        let result = extract_primitive_scalar(&StructArray::new_null(fields, 1), 0);
         assert!(result.is_err());
     }
 
@@ -476,8 +475,7 @@ mod tests {
     fn test_extract_primitive_scalar_null_list_returns_error() {
         let list_type =
             ArrowDataType::List(Arc::new(Field::new("item", ArrowDataType::Int32, true)));
-        let array = new_null_array(&list_type, 1);
-        let result = extract_primitive_scalar(array.as_ref(), 0);
+        let result = extract_primitive_scalar(new_null_array(&list_type, 1).as_ref(), 0);
         assert!(result.is_err());
     }
 
@@ -494,8 +492,7 @@ mod tests {
             )),
             false,
         );
-        let array = new_null_array(&map_type, 1);
-        let result = extract_primitive_scalar(array.as_ref(), 0);
+        let result = extract_primitive_scalar(new_null_array(&map_type, 1).as_ref(), 0);
         assert!(result.is_err());
     }
 

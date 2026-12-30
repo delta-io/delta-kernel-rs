@@ -499,12 +499,10 @@ mod tests {
     /// Ported from Hive's `TestFileUtils.testPathEscapeChars`.
     #[test]
     fn test_round_trip_all_escaped_chars_combined() {
-        let mut input = String::new();
-        for byte in 0x00..=0x7Fu8 {
-            if needs_escaping(byte) {
-                input.push(byte as char);
-            }
-        }
+        let input: String = (0x00..=0x7Fu8)
+            .filter(|&byte| needs_escaping(byte))
+            .map(char::from)
+            .collect();
         assert_eq!(unescape_path_name(&escape_partition_value(&input)), input);
     }
 

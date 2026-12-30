@@ -256,9 +256,8 @@ impl<C: UpdateTableClient + LoadTableClient> UCCommitter<C> {
             Err(ClientError::CommitVersionConflict { version })
                 if u64::try_from(version).ok() == Some(commit_metadata.version()) =>
             {
-                Ok(CommitResponse::Conflict {
-                    version: commit_metadata.version(),
-                })
+                let version = commit_metadata.version();
+                Ok(CommitResponse::Conflict { version })
             }
             Err(e) => Err(DeltaError::Generic(format!("UC update_table error: {e}"))),
         }
@@ -401,8 +400,7 @@ impl<C: UpdateTableClient + LoadTableClient + 'static> Committer for UCCommitter
             let src = catalog_commit.location();
             let dest = catalog_commit.published_location();
             match engine.storage_handler().copy_atomic(src, dest) {
-                Ok(_) => (),
-                Err(DeltaError::FileAlreadyExists(_)) => (),
+                Ok(_) | Err(DeltaError::FileAlreadyExists(_)) => (),
                 Err(e) => return Err(e),
             }
         }
@@ -752,12 +750,8 @@ mod tests {
         let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
 
         // WHEN: the committer submits one attempt without fetching catalog history.
-        let result = commit_with_style(
-            &committer,
-            &engine,
-            style,
-            catalog_managed_commit_metadata(table_root, 1),
-        );
+        let metadata = catalog_managed_commit_metadata(table_root, 1);
+        let result = commit_with_style(&committer, &engine, style, metadata);
 
         // THEN: only a confirmed rejection at the submitted version permits conflict recovery.
         if rejected_version == Some(1) {
@@ -1545,11 +1539,9 @@ mod tests {
         let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
         let commit_metadata = catalog_managed_commit_metadata(table_root, 1);
         // Committer initialized with a different table ID than what's in the metadata.
-        let committer = UCCommitter::new(
-            Arc::new(MockCatalogClient::default()),
-            "different-table-id",
-            TableIdentifier::new("test_catalog", "test_schema", "test_table"),
-        );
+        let client = Arc::new(MockCatalogClient::default());
+        let identifier = TableIdentifier::new("test_catalog", "test_schema", "test_table");
+        let committer = UCCommitter::new(client, "different-table-id", identifier);
         let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
 
         let err = commit_with_style(&committer, &engine, style, commit_metadata).unwrap_err();
@@ -1585,11 +1577,8 @@ mod tests {
         let catalog_commits: Vec<CatalogCommit> = versions
             .into_iter()
             .map(|v| {
-                CatalogCommit::new_unchecked(
-                    v,
-                    staged_commit_url(&table_root, v),
-                    published_commit_url(&table_root, v),
-                )
+                let staged_url = staged_commit_url(&table_root, v);
+                CatalogCommit::new_unchecked(v, staged_url, published_commit_url(&table_root, v))
             })
             .collect();
 
@@ -1609,11 +1598,9 @@ mod tests {
 
         // ===== WHEN =====
         let publish_metadata = PublishMetadata::try_new(12, catalog_commits).unwrap();
-        let committer = UCCommitter::new(
-            Arc::new(MockCatalogClient::default()),
-            "testUcTableId",
-            TableIdentifier::new("test_catalog", "test_schema", "test_table"),
-        );
+        let client = Arc::new(MockCatalogClient::default());
+        let identifier = TableIdentifier::new("test_catalog", "test_schema", "test_table");
+        let committer = UCCommitter::new(client, "testUcTableId", identifier);
         let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
         committer.publish(&engine, publish_metadata).unwrap();
 

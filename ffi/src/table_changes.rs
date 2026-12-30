@@ -509,8 +509,7 @@ mod tests {
         scan: &TableChangesScan,
         engine: Arc<dyn Engine>,
     ) -> delta_kernel::Result<Vec<RecordBatch>> {
-        let scan_results = scan.execute(engine)?;
-        scan_results
+        scan.execute(engine)?
             .map(|data| Ok::<_, delta_kernel::Error>(data?.try_into_record_batch()?))
             .try_collect()
     }
@@ -524,13 +523,8 @@ mod tests {
                     .fields()
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, field)| {
-                        if field.name() != "_commit_timestamp" {
-                            Some(i)
-                        } else {
-                            None
-                        }
-                    })
+                    .filter(|(_, field)| field.name() != "_commit_timestamp")
+                    .map(|(i, _)| i)
                     .collect();
 
                 let columns: Vec<ArrayRef> = keep_indices
@@ -543,8 +537,7 @@ mod tests {
                     .map(|&i| Arc::new(schema.field(i).clone()))
                     .collect();
 
-                let filtered_schema = Arc::new(Schema::new(fields));
-                RecordBatch::try_new(filtered_schema, columns).unwrap()
+                RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
             })
             .collect()
     }

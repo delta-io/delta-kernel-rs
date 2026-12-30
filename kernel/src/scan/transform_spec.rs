@@ -736,14 +736,12 @@ mod tests {
             nullable "row_commit_version_col": LONG,
         };
 
-        assert_result_error_with_message(
-            get_transform_expr(
-                &transform_spec,
-                HashMap::new(),
-                &physical_schema,
-                FileRowTrackingMetadata::default(),
-            ),
-            "Missing defaultRowCommitVersion",
+        let result = get_transform_expr(
+            &transform_spec,
+            HashMap::new(),
+            &physical_schema,
+            FileRowTrackingMetadata::default(),
         );
+        assert_result_error_with_message(result, "Missing defaultRowCommitVersion");
     }
 }

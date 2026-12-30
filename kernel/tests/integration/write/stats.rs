@@ -15,6 +15,7 @@ use delta_kernel::expressions::{ColumnName, expr};
 use delta_kernel::schema::{DataType, StructType, schema_ref};
 use delta_kernel::table_features::{ColumnMappingMode, get_any_level_column_physical_name};
 use delta_kernel::{Predicate as Pred, Snapshot};
+use itertools::Itertools;
 use rstest::rstest;
 use test_utils::rstest_reuse::apply;
 use test_utils::{
@@ -85,12 +86,8 @@ fn complex_type_batch(schema: &StructType, ids: &[i64], nulls: Option<&[bool]>) 
             .collect::<Vec<_>>(),
     );
     let variant_val_data: Vec<[u8; 2]> = ids.iter().map(|&id| [0x0Cu8, id as u8]).collect();
-    let variant_val = BinaryArray::from(
-        variant_val_data
-            .iter()
-            .map(|v| Some(&v[..]))
-            .collect::<Vec<_>>(),
-    );
+    let variant_val =
+        BinaryArray::from(variant_val_data.iter().map(|v| Some(&v[..])).collect_vec());
     let variant_fields = match arrow_schema.field_with_name("v").unwrap().data_type() {
         ArrowDataType::Struct(fields) => fields.clone(),
         other => panic!("expected Struct, got {other:?}"),
@@ -239,8 +236,7 @@ async fn test_write_stats_for_complex_type_columns(
     let batches: Vec<RecordBatch> = scan
         .execute(engine.clone())?
         .map(|r| {
-            let data = r.unwrap();
-            ArrowEngineData::try_from_engine_data(data)
+            ArrowEngineData::try_from_engine_data(r.unwrap())
                 .unwrap()
                 .record_batch()
                 .clone()
@@ -345,13 +341,8 @@ async fn test_write_stats_nested_complex_types_respect_column_limit(
         None,
     );
     let map_offsets = OffsetBuffer::new(vec![0, 1, 2, 2].into());
-    let map_array = MapArray::new(
-        map_entries_field,
-        map_offsets,
-        entries,
-        Some(NullBuffer::from_iter([true, true, false])),
-        map_sorted,
-    );
+    let nulls = Some(NullBuffer::from_iter([true, true, false]));
+    let map_array = MapArray::new(map_entries_field, map_offsets, entries, nulls, map_sorted);
 
     // Assemble the data struct
     let data_array = StructArray::new(

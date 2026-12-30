@@ -273,9 +273,8 @@ mod tests {
         let _ = storage;
         match style {
             CommitStyle::Imperative => {
-                let actions = Box::new(std::iter::once(Ok(
-                    FilteredEngineData::with_all_rows_selected(action),
-                )));
+                let data = FilteredEngineData::with_all_rows_selected(action);
+                let actions = Box::new(std::iter::once(Ok(data)));
                 committer.commit(engine, actions, commit_metadata)
             }
             #[cfg(feature = "declarative-plans")]
@@ -342,7 +341,7 @@ mod tests {
         let engine = SyncEngine::new_with_store(storage.clone());
 
         let committer = FileSystemCommitter::new();
-        let log_root = LogRoot::new(table_root).unwrap();
+        let log_root = LogRoot::try_new(table_root).unwrap();
         let protocol = Protocol::try_new_modern(Vec::<&str>::new(), Vec::<&str>::new()).unwrap();
         let schema = schema_ref! {};
         let metadata = Metadata::try_new(None, None, schema, vec![], 0, HashMap::new()).unwrap();
@@ -429,7 +428,7 @@ mod tests {
         let second_action =
             create_row(&engine, LOG_METADATA_SCHEMA.clone(), metadata2.clone()).unwrap();
         let first_metadata = CommitMetadata::new(
-            LogRoot::new(table_root.clone()).unwrap(),
+            LogRoot::try_new(table_root.clone()).unwrap(),
             1,
             CommitType::PathBasedWrite,
             12345,
@@ -439,7 +438,7 @@ mod tests {
             vec![],
         );
         let second_metadata = CommitMetadata::new(
-            LogRoot::new(table_root).unwrap(),
+            LogRoot::try_new(table_root).unwrap(),
             1,
             CommitType::PathBasedWrite,
             12346,

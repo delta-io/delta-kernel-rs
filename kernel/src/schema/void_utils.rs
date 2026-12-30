@@ -212,11 +212,10 @@ mod tests {
 
         // Deserialization succeeds — serde populates fields directly
         let field: StructField = serde_json::from_str(json).unwrap();
-        if let DataType::Map(map_type) = field.data_type() {
-            assert_eq!(*map_type.value_type(), DataType::VOID);
-        } else {
+        let DataType::Map(map_type) = field.data_type() else {
             panic!("expected map type");
-        }
+        };
+        assert_eq!(*map_type.value_type(), DataType::VOID);
 
         // The dedicated validator is what actually catches this
         let schema = schema! {

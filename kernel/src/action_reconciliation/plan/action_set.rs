@@ -143,40 +143,32 @@ impl ActionSet {
         let actions = self;
         let mut lanes = vec![];
         if actions.live_adds {
-            lanes.push((
-                FILE_ACTION_KEY_FIELD.clone(),
-                file_action_key_expr(actions.reads_removes(source)),
-            ));
+            let field = FILE_ACTION_KEY_FIELD.clone();
+            let expr = file_action_key_expr(actions.reads_removes(source));
+            lanes.push((field, expr));
         }
         if actions.metadata {
-            lanes.push((
-                StructField::not_null("metadata", DataType::BOOLEAN),
-                Expr::from_pred(col!("metaData.id").is_not_null()),
-            ));
+            let field = StructField::not_null("metadata", DataType::BOOLEAN);
+            let expr = Expr::from_pred(col!("metaData.id").is_not_null());
+            lanes.push((field, expr));
         }
         if actions.protocol {
-            lanes.push((
-                StructField::not_null("protocol", DataType::BOOLEAN),
-                Expr::from_pred(col!("protocol.minReaderVersion").is_not_null()),
-            ));
+            let field = StructField::not_null("protocol", DataType::BOOLEAN);
+            let expr = Expr::from_pred(col!("protocol.minReaderVersion").is_not_null());
+            lanes.push((field, expr));
         }
         if actions.transactions {
-            lanes.push((
-                StructField::nullable("transaction", DataType::STRING),
-                col!("txn.appId"),
-            ));
+            let field = StructField::nullable("transaction", DataType::STRING);
+            lanes.push((field, col!("txn.appId")));
         }
         if actions.domain_metadata {
-            lanes.push((
-                StructField::nullable("domain", DataType::STRING),
-                col!("domainMetadata.domain"),
-            ));
+            let field = StructField::nullable("domain", DataType::STRING);
+            lanes.push((field, col!("domainMetadata.domain")));
         }
         let key_schema = StructType::try_new(lanes.iter().map(|(field, _)| field.clone()))?;
-        Ok((
-            StructField::not_null(ACTION_KEY, key_schema),
-            Expr::struct_from(lanes.into_iter().map(|(_, expr)| expr)),
-        ))
+        let key_field = StructField::not_null(ACTION_KEY, key_schema);
+        let key_expr = Expr::struct_from(lanes.into_iter().map(|(_, expr)| expr));
+        Ok((key_field, key_expr))
     }
 
     fn read_action_names(self, source: ActionSource) -> impl Iterator<Item = &'static str> {

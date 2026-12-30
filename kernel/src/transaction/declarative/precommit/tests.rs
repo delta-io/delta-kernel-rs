@@ -39,8 +39,7 @@ fn run_checks(checks: CheckList, actions: &[StagedAction]) -> KernelResult<()> {
         }
     }
     let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA, None)?;
-    let summary = executor.execute_plan_into(plan)?;
-    validate_result(summary, &checks)
+    validate_result(executor.execute_plan_into(plan)?, &checks)
 }
 
 fn assert_result(result: KernelResult<()>, expected_error: Option<&str>) -> KernelResult<()> {
@@ -303,7 +302,7 @@ fn boolean_clustering_column_without_bounds(
             "path": "part", "stats": {"numRecords": 8, "nullCount": {"key": null_count}}
         })],
     )?;
-    let checks: CheckList = vec![Box::new(ClusteringStatsCheck::new([(
+    let checks: CheckList = vec![Box::new(ClusteringStatsCheck::try_new([(
         column_name!("key"),
         DataType::BOOLEAN,
     )])?)];
@@ -328,7 +327,7 @@ fn clustering_stats_check_skips_dv_replacements_with_logical_null_counts() -> Ke
             "replacedDv":{"cardinality":2}
         })],
     )?;
-    let checks: CheckList = vec![Box::new(ClusteringStatsCheck::new([(
+    let checks: CheckList = vec![Box::new(ClusteringStatsCheck::try_new([(
         ColumnName::new(["physical.id"]),
         DataType::LONG,
     )])?)];
@@ -371,7 +370,7 @@ fn clustering_statistics(
     #[case] error: Option<&str>,
 ) -> KernelResult<()> {
     let column = ColumnName::new(["physical.id"]);
-    let check = ClusteringStatsCheck::new([(column, DataType::LONG)])?;
+    let check = ClusteringStatsCheck::try_new([(column, DataType::LONG)])?;
     assert_eq!(check.name(), "clusteringStats");
     assert_result(run_checks(vec![Box::new(check)], actions), error)
 }
@@ -407,7 +406,7 @@ fn partition_values_match_partition_columns(
     #[case] actions: &[StagedAction],
     #[case] expected_error: Option<&str>,
 ) -> KernelResult<()> {
-    let check = PartitionValuesCheck::new(columns.iter().map(|column| column.to_string()))?;
+    let check = PartitionValuesCheck::try_new(columns.iter().map(|column| column.to_string()))?;
     let result = run_checks(vec![Box::new(check)], actions);
     let Some(expected_error) = expected_error else {
         return result;
@@ -458,10 +457,9 @@ fn partition_values_check_validates_all_rows_in_a_batch() -> KernelResult<()> {
         add_with_partition_values("invalid", Some(&[])),
     ];
     let adds = vec![make_ref(&executor, &actions)?];
-    let checks: CheckList = vec![Box::new(PartitionValuesCheck::new(["p1".to_string()])?)];
+    let checks: CheckList = vec![Box::new(PartitionValuesCheck::try_new(["p1".to_string()])?)];
     let plan = build_plan(&adds, &[], &checks, &STATS_SCHEMA, None)?;
-    let summary = executor.execute_plan_into(plan)?;
-    let error = validate_result(summary, &checks).unwrap_err();
+    let error = validate_result(executor.execute_plan_into(plan)?, &checks).unwrap_err();
     let is_partition_values_error = matches!(
         error.without_backtrace(),
         KernelError::InvalidPartitionValues(_)
@@ -491,7 +489,7 @@ fn partition_values_accept_non_nullable_map_values() -> KernelResult<()> {
     })?;
     let executor = SyncPlanExecutor::default();
     let adds = vec![executor.execute_and_retain("adds", input.build()?)?];
-    let checks: CheckList = vec![Box::new(PartitionValuesCheck::new(["p1".to_string()])?)];
+    let checks: CheckList = vec![Box::new(PartitionValuesCheck::try_new(["p1".to_string()])?)];
 
     // WHEN: the pre-commit plan is built and executed.
     let plan = build_plan(&adds, &[], &checks, &STATS_SCHEMA, None)?;
@@ -577,7 +575,7 @@ fn clustering_statistics_identify_failing_physical_column(
     let source = executor.execute_and_retain("adds", input.build()?)?;
     let checks: CheckList = vec![
         Box::new(AddFileFieldsCheck),
-        Box::new(ClusteringStatsCheck::new([
+        Box::new(ClusteringStatsCheck::try_new([
             (ColumnName::new(["physical.id"]), DataType::LONG),
             (
                 ColumnName::new(["parent", "physical.tag"]),
@@ -587,8 +585,7 @@ fn clustering_statistics_identify_failing_physical_column(
     ];
     let plan = build_plan(&[source], &[], &checks, &stats_schema, None)?;
     assert_eq!(plan.schema, *CheckResults::schema_ref());
-    let summary = executor.execute_plan_into(plan)?;
-    let result = validate_result(summary, &checks);
+    let result = validate_result(executor.execute_plan_into(plan)?, &checks);
     if let Some(column) = expected_column {
         let error = result.unwrap_err();
         assert!(error.to_string().contains("AddFile for 'part'"), "{error}");
@@ -870,8 +867,7 @@ fn empty_inputs(#[values(false, true)] with_source: bool) -> KernelResult<()> {
         vec![]
     };
     let plan = build_plan(&sources, &[], &checks, &STATS_SCHEMA, None)?;
-    let summary = executor.execute_plan_into(plan)?;
-    validate_result(summary, &checks)
+    validate_result(executor.execute_plan_into(plan)?, &checks)
 }
 
 #[rstest]
@@ -935,8 +931,7 @@ fn summary_stream_cardinality_and_errors(
     // THEN: stream and cardinality errors take precedence over the summary's domain failure.
     let expected_error = expected_error.or(invalid_size.then_some("negative size -1"));
     if let Some(message) = expected_error {
-        let error = result.unwrap_err();
-        assert!(error.to_string().contains(message), "{error}");
+        assert_result_error_with_message(result, message);
     } else {
         result?;
     }
@@ -1005,8 +1000,7 @@ fn duplicate_paths_within_relation_are_rejected(
     };
     // GIVEN: identical paths in one retained relation, within or across batches.
     let source = if multiple_batches {
-        let source = make_ref(&executor, &[action])?;
-        let input = PlanBuilder::relation_source(source);
+        let input = PlanBuilder::relation_source(make_ref(&executor, &[action])?);
         executor.execute_and_retain(
             "multi-batch",
             PlanBuilder::union_all([input.clone(), input])?.build()?,

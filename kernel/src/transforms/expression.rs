@@ -252,16 +252,13 @@ pub trait ExpressionTransform<'a> {
     fn transform_expr(&mut self, expr: &'a Expression) -> Self::Output<Expression> {
         match expr {
             Expression::Literal(s) => {
-                let child = self.transform_expr_literal(s);
-                map_owned_or_else(expr, child, Expression::Literal)
+                map_owned_or_else(expr, self.transform_expr_literal(s), Expression::Literal)
             }
             Expression::Column(c) => {
-                let child = self.transform_expr_column(c);
-                map_owned_or_else(expr, child, Expression::Column)
+                map_owned_or_else(expr, self.transform_expr_column(c), Expression::Column)
             }
             Expression::Predicate(p) => {
-                let child = self.transform_expr_pred(p);
-                map_owned_or_else(expr, child, Expression::from)
+                map_owned_or_else(expr, self.transform_expr_pred(p), Expression::from)
             }
             Expression::Struct(s, nullability) => {
                 let map_owned = |exprs| Expression::Struct(exprs, nullability.clone());
@@ -272,24 +269,19 @@ pub trait ExpressionTransform<'a> {
                 map_owned_or_else(expr, child, Expression::StructPatch)
             }
             Expression::Unary(u) => {
-                let child = self.transform_expr_unary(u);
-                map_owned_or_else(expr, child, Expression::Unary)
+                map_owned_or_else(expr, self.transform_expr_unary(u), Expression::Unary)
             }
             Expression::Binary(b) => {
-                let child = self.transform_expr_binary(b);
-                map_owned_or_else(expr, child, Expression::Binary)
+                map_owned_or_else(expr, self.transform_expr_binary(b), Expression::Binary)
             }
             Expression::Variadic(v) => {
-                let child = self.transform_expr_variadic(v);
-                map_owned_or_else(expr, child, Expression::Variadic)
+                map_owned_or_else(expr, self.transform_expr_variadic(v), Expression::Variadic)
             }
             Expression::CaseWhen(c) => {
-                let child = self.transform_expr_case_when(c);
-                map_owned_or_else(expr, child, Expression::CaseWhen)
+                map_owned_or_else(expr, self.transform_expr_case_when(c), Expression::CaseWhen)
             }
             Expression::Opaque(o) => {
-                let child = self.transform_expr_opaque(o);
-                map_owned_or_else(expr, child, Expression::Opaque)
+                map_owned_or_else(expr, self.transform_expr_opaque(o), Expression::Opaque)
             }
             Expression::ParseJson(p) => {
                 let child = self.transform_expr_parse_json(p);
@@ -300,16 +292,13 @@ pub trait ExpressionTransform<'a> {
                 map_owned_or_else(expr, child, Expression::MapToStruct)
             }
             Expression::Map(m) => {
-                let child = self.transform_expr_map(m);
-                map_owned_or_else(expr, child, Expression::Map)
+                map_owned_or_else(expr, self.transform_expr_map(m), Expression::Map)
             }
             Expression::Cast(c) => {
-                let child = self.transform_expr_cast(c);
-                map_owned_or_else(expr, child, Expression::Cast)
+                map_owned_or_else(expr, self.transform_expr_cast(c), Expression::Cast)
             }
             Expression::Unknown(u) => {
-                let child = self.transform_expr_unknown(u);
-                map_owned_or_else(expr, child, Expression::Unknown)
+                map_owned_or_else(expr, self.transform_expr_unknown(u), Expression::Unknown)
             }
         }
     }
@@ -320,20 +309,14 @@ pub trait ExpressionTransform<'a> {
     fn transform_pred(&mut self, pred: &'a Predicate) -> Self::Output<Predicate> {
         match pred {
             Predicate::BooleanExpression(e) => {
-                let child = self.transform_expr(e);
-                map_owned_or_else(pred, child, Predicate::BooleanExpression)
+                map_owned_or_else(pred, self.transform_expr(e), Predicate::BooleanExpression)
             }
-            Predicate::Not(p) => {
-                let child = self.transform_pred_not(p);
-                map_owned_or_else(pred, child, |p| p)
-            }
+            Predicate::Not(p) => map_owned_or_else(pred, self.transform_pred_not(p), |p| p),
             Predicate::Unary(u) => {
-                let child = self.transform_pred_unary(u);
-                map_owned_or_else(pred, child, Predicate::Unary)
+                map_owned_or_else(pred, self.transform_pred_unary(u), Predicate::Unary)
             }
             Predicate::Binary(b) => {
-                let child = self.transform_pred_binary(b);
-                map_owned_or_else(pred, child, Predicate::Binary)
+                map_owned_or_else(pred, self.transform_pred_binary(b), Predicate::Binary)
             }
             // Route through the constructor to normalize in case the transform removed children.
             // When `transform_pred` returns `None` for a child, it is filtered out, which may
@@ -347,12 +330,10 @@ pub trait ExpressionTransform<'a> {
                 map_owned_or_else(pred, child, Predicate::MumblingBitmapContains)
             }
             Predicate::Opaque(o) => {
-                let child = self.transform_pred_opaque(o);
-                map_owned_or_else(pred, child, Predicate::Opaque)
+                map_owned_or_else(pred, self.transform_pred_opaque(o), Predicate::Opaque)
             }
             Predicate::Unknown(u) => {
-                let child = self.transform_pred_unknown(u);
-                map_owned_or_else(pred, child, Predicate::Unknown)
+                map_owned_or_else(pred, self.transform_pred_unknown(u), Predicate::Unknown)
             }
         }
     }
@@ -1095,11 +1076,10 @@ mod tests {
             transform_output_type!(|'a, T| Cow<'a, T>);
 
             fn transform_expr_literal(&mut self, value: &'a Scalar) -> Cow<'a, Scalar> {
-                if let Scalar::Integer(n) = value {
-                    Cow::Owned(Scalar::Integer(n * 2))
-                } else {
-                    Cow::Borrowed(value)
-                }
+                let Scalar::Integer(n) = value else {
+                    return Cow::Borrowed(value);
+                };
+                Cow::Owned(Scalar::Integer(n * 2))
             }
         }
 

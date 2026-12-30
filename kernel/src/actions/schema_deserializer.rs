@@ -337,9 +337,8 @@ mod tests {
         let equivalent = parse(&json, 128);
         assert_eq!(default.is_ok(), equivalent.is_ok());
         let result = parse(&json, SCHEMA_RECURSION_LIMIT).unwrap();
-        if let Ok(expected) = default {
-            assert_eq!(result, expected);
-        }
+        let Ok(expected) = default else { return };
+        assert_eq!(result, expected);
     }
 
     #[rstest]

@@ -148,10 +148,8 @@ pub struct ActionReconciliationIterator {
 impl ActionReconciliationIterator {
     /// Create a new iterator with counters initialized to 0
     pub(crate) fn new(inner: Box<dyn KernelResultIterator<ActionReconciliationBatch>>) -> Self {
-        Self {
-            inner,
-            state: Arc::new(ActionReconciliationIteratorState::default()),
-        }
+        let state = Arc::new(ActionReconciliationIteratorState::default());
+        Self { inner, state }
     }
 
     /// Get the shared state. This allows sharing of stats.
@@ -1474,9 +1472,7 @@ mod tests {
             &mut seen_domains,
             Some(1000),
         );
-        let defaults = (0..12)
-            .map(|_| MockErrorGetData::default())
-            .collect::<Vec<_>>();
+        let defaults = (0..12).map(|_| MockErrorGetData::default()).collect_vec();
         let error_mock = FlexibleMock {
             error_field: "lastUpdated",
         };
@@ -1499,15 +1495,11 @@ mod tests {
         let mut seen_domains = HashSet::new();
         let mut visitor =
             create_test_visitor(&mut seen_file_keys, &mut seen_txns, &mut seen_domains, None);
-        let defaults = (0..5)
-            .map(|_| MockErrorGetData::default())
-            .collect::<Vec<_>>();
+        let defaults = (0..5).map(|_| MockErrorGetData::default()).collect_vec();
         let error_mock = FlexibleMock {
             error_field: "deletionTimestamp",
         };
-        let defaults2 = (0..9)
-            .map(|_| MockErrorGetData::default())
-            .collect::<Vec<_>>();
+        let defaults2 = (0..9).map(|_| MockErrorGetData::default()).collect_vec();
         let mut getters: Vec<&dyn GetData<'_>> =
             defaults.iter().map(|g| g as &dyn GetData<'_>).collect();
         getters.push(&error_mock); // remove.path
@@ -1524,8 +1516,7 @@ mod tests {
             // This will create valid data that parses correctly
             r#"{"add":{"path":"test","partitionValues":{},"size":100,"modificationTime":123,"dataChange":true}}"#,
         ].into();
-        let actions = parse_json_batch(json_strings);
-        let batch = ActionsBatch::new(actions, true);
+        let batch = ActionsBatch::new(parse_json_batch(json_strings), true);
 
         // Create a processor and try to process the batch
         // We can't easily trigger an error in the normal flow since parse_json_batch creates valid

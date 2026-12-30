@@ -466,8 +466,7 @@ mod tests {
     fn test_default_engine() {
         let tmp = tempfile::tempdir().unwrap();
         let url = Url::from_directory_path(tmp.path()).unwrap();
-        let object_store = Arc::new(LocalFileSystem::new());
-        let engine = DefaultEngineBuilder::new(object_store).build();
+        let engine = DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build();
         test_arrow_engine(&engine, &url);
     }
 
@@ -484,8 +483,7 @@ mod tests {
     fn test_default_engine_builder_new_and_build() {
         let tmp = tempfile::tempdir().unwrap();
         let url = Url::from_directory_path(tmp.path()).unwrap();
-        let object_store = Arc::new(LocalFileSystem::new());
-        let engine = DefaultEngineBuilder::new(object_store).build();
+        let engine = DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build();
         test_arrow_engine(&engine, &url);
     }
 
@@ -511,8 +509,7 @@ mod tests {
     fn test_default_engine_builder_method() {
         let tmp = tempfile::tempdir().unwrap();
         let url = Url::from_directory_path(tmp.path()).unwrap();
-        let object_store = Arc::new(LocalFileSystem::new());
-        let engine = DefaultEngine::builder(object_store).build();
+        let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
         test_arrow_engine(&engine, &url);
     }
 

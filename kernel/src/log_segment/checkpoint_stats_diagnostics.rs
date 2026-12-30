@@ -227,8 +227,7 @@ impl<'a> StatsColumnPresenceChecker<'a> {
         path: &mut Vec<&'a str>,
     ) {
         for field in requested.fields() {
-            let name = field.name();
-            path.push(name);
+            path.push(field.name());
             if let Some(children) = as_struct(field) {
                 self.collect(children, requested_stats, available_stats, path);
             } else if self.seen.insert(path.clone()) {

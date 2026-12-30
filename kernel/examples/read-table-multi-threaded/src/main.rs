@@ -127,8 +127,7 @@ fn try_main() -> delta_kernel::Result<()> {
         drop(record_batch_tx);
 
         for res in scan_metadata {
-            let scan_metadata = res?;
-            scan_file_tx = scan_metadata.visit_scan_files(scan_file_tx, send_scan_file)?;
+            scan_file_tx = res?.visit_scan_files(scan_file_tx, send_scan_file)?;
         }
 
         drop(scan_file_tx);

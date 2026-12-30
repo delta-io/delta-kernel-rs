@@ -468,10 +468,8 @@ mod tests {
             .await
             .unwrap();
         }
-        let engine = engine_to_handle(
-            Arc::new(SyncEngine::new_with_store(store)),
-            TEST_ERROR_ALLOCATORS,
-        );
+        let engine = Arc::new(SyncEngine::new_with_store(store));
+        let engine = engine_to_handle(engine, TEST_ERROR_ALLOCATORS);
         let range = unsafe {
             let builder = ok_or_panic(commit_range_builder_for(
                 kernel_string_slice!(TABLE_ROOT),

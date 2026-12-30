@@ -562,9 +562,8 @@ fn collect_stats_raw(
         if let Some(arr) = stats.min_value {
             min_values.push(field.name(), arr);
         }
-        if let Some(arr) = stats.max_value {
-            max_values.push(field.name(), arr);
-        }
+        let Some(arr) = stats.max_value else { continue };
+        max_values.push(field.name(), arr);
     }
 
     // Build output struct
@@ -1956,13 +1955,10 @@ mod tests {
         for field in fields.iter() {
             let mut path = prefix.to_vec();
             path.push(field.name().clone());
-            match field.data_type() {
-                DataType::Struct(sub_fields) => {
-                    columns.extend(extract_leaf_columns(sub_fields, &path));
-                }
-                _ => {
-                    columns.push(ColumnName::new(path));
-                }
+            if let DataType::Struct(sub_fields) = field.data_type() {
+                columns.extend(extract_leaf_columns(sub_fields, &path));
+            } else {
+                columns.push(ColumnName::new(path));
             }
         }
         columns
@@ -2451,11 +2447,8 @@ mod tests {
         columns[index] = if section == NUM_RECORDS {
             maximum
         } else {
-            Arc::new(StructArray::new(
-                columns[index].as_struct().fields().clone(),
-                vec![maximum],
-                None,
-            ))
+            let fields = columns[index].as_struct().fields().clone();
+            Arc::new(StructArray::new(fields, vec![maximum], None))
         };
         *total = StructArray::new(total.fields().clone(), columns, None);
 
@@ -2492,29 +2485,23 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_internal_error(
-            reduce_stats(&stats, TruncateStats::Yes),
-            "unknown stats section",
-        );
+        let result = reduce_stats(&stats, TruncateStats::Yes);
+        assert_internal_error(result, "unknown stats section");
     }
 
     #[test]
     fn test_reduce_stats_children_rejects_non_struct() {
         let leaf = Arc::new(Int64Array::from(vec![1])) as ArrayRef;
-        assert_internal_error(
-            reduce_stats_children(&leaf, &reduce_count_leaf),
-            "expected struct in stats sub-tree",
-        );
+        let result = reduce_stats_children(&leaf, &reduce_count_leaf);
+        assert_internal_error(result, "expected struct in stats sub-tree");
     }
 
     #[test]
     fn test_leaf_reducers_reject_wrong_type() {
         let strings = Arc::new(StringArray::from(vec!["a"])) as ArrayRef;
         assert_internal_error(reduce_count_leaf(&strings), "expected Int64 count leaf");
-        assert_internal_error(
-            reduce_bool_and_leaf(&strings),
-            "expected Boolean tightBounds leaf",
-        );
+        let result = reduce_bool_and_leaf(&strings);
+        assert_internal_error(result, "expected Boolean tightBounds leaf");
     }
 
     // Neither reducer may invent a value: a null count is unknown, not zero, and a null
@@ -2687,9 +2674,8 @@ mod tests {
 
         let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
         let physical_schema = StructType::try_from_arrow(schema.as_ref()).unwrap();
-        let mut writer = Writer {
-            acc: FileStatsAccumulator::new(&[column_name!("n")], &physical_schema),
-        };
+        let acc = FileStatsAccumulator::new(&[column_name!("n")], &physical_schema);
+        let mut writer = Writer { acc };
         let batch = RecordBatch::try_new(schema, vec![i64s(&[1, 2])]).unwrap();
         writer.write_row_group(&batch).unwrap();
         assert!(writer.acc.finish().unwrap().is_some());

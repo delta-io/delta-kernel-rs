@@ -164,10 +164,8 @@ pub(crate) fn binary_search_by_key_with_bounds<'a, T, K: Ord + Debug, E: Error>(
         // Use the key function to get a key. Return an error otherwise.
         let mid_key = key_fn(&values[mid]).map_err(SearchError::KeyFunctionError)?;
         match (key.cmp(&mid_key), bound) {
-            (Ordering::Less, _) => hi = mid,
-            (Ordering::Equal, Bound::LeastUpper) => hi = mid,
-            (Ordering::Equal, Bound::GreatestLower) => lo = mid + 1,
-            (Ordering::Greater, _) => lo = mid + 1,
+            (Ordering::Less, _) | (Ordering::Equal, Bound::LeastUpper) => hi = mid,
+            (Ordering::Equal, Bound::GreatestLower) | (Ordering::Greater, _) => lo = mid + 1,
         }
     }
 

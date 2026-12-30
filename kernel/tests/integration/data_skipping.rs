@@ -361,9 +361,8 @@ fn read_stats_parsed_output(
         };
         let probe_min = int_col(&min_values, probe)?;
         let probe_max = int_col(&max_values, probe)?;
-        for row in 0..batch.num_rows() {
-            min_max.push((probe_min.value(row), probe_max.value(row)));
-        }
+        min_max
+            .extend((0..batch.num_rows()).map(|row| (probe_min.value(row), probe_max.value(row))));
     }
     min_max.sort_unstable();
     Ok(StatsParsedOutput {
@@ -1305,10 +1304,8 @@ async fn interval_partition_values_do_not_prune_files(
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
     let data_schema = schema! { nullable "v": LONG };
-    let batch = RecordBatch::try_new(
-        Arc::new((&data_schema).try_into_arrow()?),
-        vec![Arc::new(Int64Array::from(vec![1]))],
-    )?;
+    let arrow_schema = Arc::new((&data_schema).try_into_arrow()?);
+    let batch = RecordBatch::try_new(arrow_schema, vec![Arc::new(Int64Array::from(vec![1]))])?;
     snapshot = write_batch_to_table(
         &helper,
         &snapshot,

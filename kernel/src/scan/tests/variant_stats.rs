@@ -1,4 +1,5 @@
 use ::test_utils::add_commit;
+use itertools::Itertools;
 
 use super::*;
 use crate::actions::{TIGHT_BOUNDS, get_commit_schema};
@@ -83,13 +84,7 @@ async fn setup_variant_stats_table() -> (DelegatingEngine, String) {
             inner: sync.evaluation_handler(),
         },
     ));
-    let commit = |actions: &[serde_json::Value]| {
-        actions
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
+    let commit = |actions: &[serde_json::Value]| actions.iter().join("\n");
 
     let table_schema = schema! {
         nullable "id": LONG,
@@ -238,14 +233,11 @@ fn collect_variant_bounds(
             let variant = get_column!(bounds, "v", StructArray);
             let metadata = get_column!(variant, "metadata", BinaryArray);
             let value = get_column!(variant, "value", BinaryArray);
-            for row in 0..batch.num_rows() {
-                actual.push((
-                    paths.value(row).to_string(),
-                    bound,
-                    metadata.value(row).to_vec(),
-                    value.value(row).to_vec(),
-                ));
-            }
+            actual.extend((0..batch.num_rows()).map(|row| {
+                let path = paths.value(row).to_string();
+                let row_metadata = metadata.value(row).to_vec();
+                (path, bound, row_metadata, value.value(row).to_vec())
+            }));
         }
     }
     actual.sort();

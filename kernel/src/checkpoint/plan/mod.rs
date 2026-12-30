@@ -59,10 +59,8 @@ impl CheckpointWriter {
                 && checkpoint.version == self.snapshot.version()
             {
                 report.outcome = DeclarativeCheckpointWriteOutcome::FileAlreadyExists;
-                return Err(KernelError::FileAlreadyExists(
-                    checkpoint.location.location.to_string(),
-                )
-                .into());
+                let url = checkpoint.location.location.to_string();
+                return Err(KernelError::FileAlreadyExists(url).into());
             }
             let (plan, checkpoint_schema) = self.checkpoint_plan(engine, report)?;
             let result = Self::execute_checkpoint_plan(executor.as_ref(), plan, report)?;
@@ -80,11 +78,10 @@ impl CheckpointWriter {
         &self,
         engine: &dyn Engine,
     ) -> KernelResult<Plan> {
-        let mut report = DeclarativeCheckpointWriteReport::new(
-            MetricContext::new(MetricId::new()),
-            self.snapshot.version(),
-            SelectedCheckpointType::V1,
-        );
+        let context = MetricContext::new(MetricId::new());
+        let version = self.snapshot.version();
+        let mut report =
+            DeclarativeCheckpointWriteReport::new(context, version, SelectedCheckpointType::V1);
         self.checkpoint_actions(engine, &mut report)?.build()
     }
 

@@ -605,13 +605,10 @@ async fn add_columns_lifecycle(
                 .add_column(StructField::nullable(name, DataType::STRING)),
             engine.as_ref(),
         )?;
-        let committed = helper
+        let post = helper
             .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
-            .unwrap_committed();
-        let post = committed
-            .post_commit_snapshot()
-            .expect("post-commit snapshot");
-        let (_, ckpt) = post.clone().checkpoint(engine.as_ref(), None)?;
+            .unwrap_post_commit_snapshot();
+        let (_, ckpt) = post.checkpoint(engine.as_ref(), None)?;
         current = ckpt;
     }
 
@@ -901,15 +898,12 @@ async fn back_to_back_alters_with_checkpoint(
             .add_column(StructField::nullable("a", DataType::STRING)),
         engine.as_ref(),
     )?;
-    let v1 = helper
+    let v1_snap = helper
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
-        .unwrap_committed();
-    let v1_snap = v1
-        .post_commit_snapshot()
-        .expect("post-commit snapshot at v1");
+        .unwrap_post_commit_snapshot();
 
     // Checkpoint at v1.
-    let (_, v1_ckpt) = v1_snap.clone().checkpoint(engine.as_ref(), None)?;
+    let (_, v1_ckpt) = v1_snap.checkpoint(engine.as_ref(), None)?;
 
     // v2: add column "b" on top of the checkpointed snapshot.
     let txn = helper.build_txn(
@@ -918,12 +912,9 @@ async fn back_to_back_alters_with_checkpoint(
             .add_column(StructField::nullable("b", DataType::INTEGER)),
         engine.as_ref(),
     )?;
-    let v2 = helper
+    let v2_snap = helper
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
-        .unwrap_committed();
-    let v2_snap = v2
-        .post_commit_snapshot()
-        .expect("post-commit snapshot at v2");
+        .unwrap_post_commit_snapshot();
 
     // v3: write one row populating both new columns.
     let evolved_arrow_schema: delta_kernel::arrow::datatypes::SchemaRef =
@@ -938,7 +929,7 @@ async fn back_to_back_alters_with_checkpoint(
         ],
     )
     .unwrap();
-    write_batch_to_table(&helper, v2_snap, engine.as_ref(), batch, HashMap::new()).await?;
+    write_batch_to_table(&helper, &v2_snap, engine.as_ref(), batch, HashMap::new()).await?;
 
     // Reload from scratch: kernel must rebuild from checkpoint + alter commits + data commit.
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -958,19 +949,9 @@ async fn back_to_back_alters_with_checkpoint(
     let batches = test_utils::read_scan(&scan, engine.clone())?;
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     assert_eq!(total_rows, 1);
-    let a_col = batches[0]
-        .column_by_name("a")
-        .expect("column a")
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .expect("a is string");
+    let a_col = test_utils::get_column!(batches[0], "a", StringArray);
     assert_eq!(a_col.value(0), "val_a");
-    let b_col = batches[0]
-        .column_by_name("b")
-        .expect("column b")
-        .as_any()
-        .downcast_ref::<Int32Array>()
-        .expect("b is int");
+    let b_col = test_utils::get_column!(batches[0], "b", Int32Array);
     assert_eq!(b_col.value(0), 100);
 
     Ok(())
@@ -1587,16 +1568,13 @@ async fn set_nullable_on_layout_column_with_checkpoint(
             .set_nullable(ColumnName::new([col_name])),
         engine.as_ref(),
     )?;
-    let v2 = helper
+    let v2_snap = helper
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
-        .unwrap_committed();
-    let v2_snap = v2
-        .post_commit_snapshot()
-        .expect("post-commit snapshot at v2");
+        .unwrap_post_commit_snapshot();
     assert!(v2_snap.schema().field(col_name).unwrap().is_nullable());
 
     // Checkpoint at v2 so reload exercises the checkpoint path.
-    v2_snap.clone().checkpoint(engine.as_ref(), None)?;
+    v2_snap.checkpoint(engine.as_ref(), None)?;
 
     // Reload from scratch and verify the schema and row survive.
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1694,13 +1672,10 @@ async fn chain_add_column_and_set_nullable(
             .set_nullable(column_name!("id")),
         engine.as_ref(),
     )?;
-    let v1 = helper
+    let v1_snap = helper
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
-        .unwrap_committed();
-    let v1_snap = v1
-        .post_commit_snapshot()
-        .expect("post-commit snapshot at v1");
-    let (_, v1_ckpt) = v1_snap.clone().checkpoint(engine.as_ref(), None)?;
+        .unwrap_post_commit_snapshot();
+    let (_, v1_ckpt) = v1_snap.checkpoint(engine.as_ref(), None)?;
     let txn = helper.build_txn(
         v1_ckpt
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
@@ -1708,13 +1683,10 @@ async fn chain_add_column_and_set_nullable(
             .set_nullable(column_name!("name")),
         engine.as_ref(),
     )?;
-    let v2 = helper
+    let v2_snap = helper
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
-        .unwrap_committed();
-    let v2_snap = v2
-        .post_commit_snapshot()
-        .expect("post-commit snapshot at v2");
-    v2_snap.clone().checkpoint(engine.as_ref(), None)?;
+        .unwrap_post_commit_snapshot();
+    v2_snap.checkpoint(engine.as_ref(), None)?;
 
     let reloaded = Snapshot::builder_for(table_path).build(engine.as_ref())?;
     let schema = reloaded.schema();
@@ -1792,10 +1764,8 @@ async fn add_column_with_stray_cm_metadata_on_non_cm_table_is_stripped(
         );
         (outer, vec!["outer".to_string(), "inner".to_string()])
     } else {
-        (
-            field_with_stray_key("tainted", &key, DataType::STRING),
-            vec!["tainted".to_string()],
-        )
+        let field = field_with_stray_key("tainted", &key, DataType::STRING);
+        (field, vec!["tainted".to_string()])
     };
 
     let txn = helper.build_txn(
@@ -2144,8 +2114,7 @@ async fn add_column_with_only_id_fills_physical_name(
         engine.as_ref(),
         &[("delta.columnMapping.mode", cm_mode)],
     )?;
-    let original_max = max_column_id(&snapshot).expect("CM table must have maxColumnId");
-    let supplied_id = original_max + 7;
+    let supplied_id = max_column_id(&snapshot).expect("CM table must have maxColumnId") + 7;
 
     let field = fixtures::cm_field_id_only("id_only", supplied_id, DataType::STRING);
 

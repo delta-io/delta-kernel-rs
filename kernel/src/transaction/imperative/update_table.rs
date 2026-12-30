@@ -444,82 +444,75 @@ impl FilteredRowVisitor for DvMatchVisitor<'_> {
         let num_rows = rows.num_rows();
         self.new_entries.reserve(num_rows);
         for row_index in rows {
-            // Fill in null entries for any deselected rows before this one.
-            self.new_entries.resize_with(row_index, DvUpdateEntry::null);
-            let path_opt: Option<String> = getters[Self::PATH_INDEX].get_opt(row_index, "path")?;
-            let Some(path) = path_opt else {
-                // Null path means a non-add action row (remove, metadata, etc.)
-                self.new_entries.push(DvUpdateEntry::null());
+            let path: Option<String> = getters[Self::PATH_INDEX].get_opt(row_index, "path")?;
+            let Some(path) = path else { continue };
+            let Some(dv_result) = self.dv_updates.get(&path) else {
                 continue;
             };
-            if let Some(dv_result) = self.dv_updates.get(&path) {
-                // DVs require an accurate numRecords stat per the Delta protocol.
-                let stats: Option<String> =
-                    getters[Self::STATS_INDEX].get_opt(row_index, "stats")?;
-                let stats = stats.ok_or_else(|| {
-                    KernelError::generic(format!(
-                        "stage_deletion_vector_updates: file {path} has no stats; \
+            // DVs require an accurate numRecords stat per the Delta protocol.
+            let stats: Option<String> = getters[Self::STATS_INDEX].get_opt(row_index, "stats")?;
+            let stats = stats.ok_or_else(|| {
+                KernelError::generic(format!(
+                    "stage_deletion_vector_updates: file {path} has no stats; \
                          deletion vectors require an accurate {NUM_RECORDS}"
-                    ))
-                })?;
-                let mut parsed: serde_json::Value = serde_json::from_str(&stats).map_err(|e| {
-                    KernelError::generic(format!(
-                        "stage_deletion_vector_updates: stats for {path} is not valid JSON: {e}"
-                    ))
-                })?;
-                let stats_obj = parsed.as_object_mut().ok_or_else(|| {
-                    KernelError::generic(format!(
-                        "stage_deletion_vector_updates: stats for {path} is not a JSON object"
-                    ))
-                })?;
-                if stats_obj
-                    .get(NUM_RECORDS)
-                    .and_then(serde_json::Value::as_u64)
-                    .is_none()
-                {
-                    return Err(KernelError::generic(format!(
-                        "stage_deletion_vector_updates: stats for {path} is missing {NUM_RECORDS} \
+                ))
+            })?;
+            let mut parsed: serde_json::Value = serde_json::from_str(&stats).map_err(|e| {
+                KernelError::generic(format!(
+                    "stage_deletion_vector_updates: stats for {path} is not valid JSON: {e}"
+                ))
+            })?;
+            let stats_obj = parsed.as_object_mut().ok_or_else(|| {
+                KernelError::generic(format!(
+                    "stage_deletion_vector_updates: stats for {path} is not a JSON object"
+                ))
+            })?;
+            if stats_obj
+                .get(NUM_RECORDS)
+                .and_then(serde_json::Value::as_u64)
+                .is_none()
+            {
+                return Err(KernelError::generic(format!(
+                    "stage_deletion_vector_updates: stats for {path} is missing {NUM_RECORDS} \
                          or it is not a non-negative integer"
-                    )));
-                }
-
-                // Widen tightBounds to false (unless already false) instead of recomputing the
-                // stats.
-                let already_wide = stats_obj
-                    .get(TIGHT_BOUNDS)
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(false);
-                let new_stats = if already_wide {
-                    stats
-                } else {
-                    stats_obj.insert(TIGHT_BOUNDS.to_string(), serde_json::Value::Bool(false));
-                    serde_json::to_string(&parsed).map_err(|e| {
-                        KernelError::generic(format!(
-                            "stage_deletion_vector_updates: failed to re-serialize stats \
-                             for {path}: {e}"
-                        ))
-                    })?
-                };
-                let deletion_vector = Scalar::Struct(StructData::try_new(
-                    DeletionVectorDescriptor::schema_ref().clone(),
-                    vec![
-                        Scalar::from(dv_result.storage_type.to_string()),
-                        Scalar::from(dv_result.path_or_inline_dv.clone()),
-                        Scalar::from(dv_result.offset),
-                        Scalar::from(dv_result.size_in_bytes),
-                        Scalar::from(dv_result.cardinality),
-                    ],
-                )?);
-                self.new_entries.push(DvUpdateEntry {
-                    deletion_vector,
-                    stats: Scalar::from(new_stats),
-                });
-                self.matched_file_indexes.push(row_index);
-            } else {
-                self.new_entries.push(DvUpdateEntry::null());
+                )));
             }
+
+            // Widen tightBounds to false (unless already false) instead of recomputing the
+            // stats.
+            let already_wide = stats_obj
+                .get(TIGHT_BOUNDS)
+                .and_then(serde_json::Value::as_bool)
+                == Some(false);
+            let new_stats = if already_wide {
+                stats
+            } else {
+                stats_obj.insert(TIGHT_BOUNDS.to_string(), serde_json::Value::Bool(false));
+                serde_json::to_string(&parsed).map_err(|e| {
+                    KernelError::generic(format!(
+                        "stage_deletion_vector_updates: failed to re-serialize stats \
+                             for {path}: {e}"
+                    ))
+                })?
+            };
+            let deletion_vector = Scalar::Struct(StructData::try_new(
+                DeletionVectorDescriptor::schema_ref().clone(),
+                vec![
+                    Scalar::from(dv_result.storage_type.to_string()),
+                    Scalar::from(dv_result.path_or_inline_dv.clone()),
+                    Scalar::from(dv_result.offset),
+                    Scalar::from(dv_result.size_in_bytes),
+                    Scalar::from(dv_result.cardinality),
+                ],
+            )?);
+            // Keep entries aligned with the batch across deselected and unmatched rows.
+            self.new_entries.resize_with(row_index, DvUpdateEntry::null);
+            self.new_entries.push(DvUpdateEntry {
+                deletion_vector,
+                stats: Scalar::from(new_stats),
+            });
+            self.matched_file_indexes.push(row_index);
         }
-        // Pad with trailing null entries for any deselected rows at the end.
         self.new_entries.resize_with(num_rows, DvUpdateEntry::null);
         Ok(())
     }

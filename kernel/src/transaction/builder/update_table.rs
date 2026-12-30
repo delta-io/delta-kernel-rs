@@ -1935,9 +1935,8 @@ mod tests {
 
         let data = || {
             let values = Arc::new(Int32Array::from(vec![1; selection_vector.len()])) as ArrayRef;
-            Box::new(ArrowEngineData::new(
-                RecordBatch::try_from_iter([("value", values)]).unwrap(),
-            ))
+            let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
+            Box::new(ArrowEngineData::new(batch))
         };
         match action {
             StagedFileAction::Add => transaction.stage_file_additions(data()),

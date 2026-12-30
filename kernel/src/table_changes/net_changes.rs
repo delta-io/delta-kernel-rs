@@ -92,10 +92,9 @@ pub(super) fn collapse_net_changes(
                 remove: None,
             },
             (Some(remove), Some(add)) if remove.deletion_vector != add.deletion_vector => {
-                TableChangesFileAction {
-                    add: Some(add),
-                    remove: Some(remove),
-                }
+                let add = Some(add);
+                let remove = Some(remove);
+                TableChangesFileAction { add, remove }
             }
             (Some(_), Some(_)) | (None, None) => continue,
         };
@@ -181,10 +180,9 @@ mod tests {
         add_dv: Option<DeletionVectorDescriptor>,
         removed_dv: Option<DeletionVectorDescriptor>,
     ) -> TableChangesFileAction {
-        TableChangesFileAction {
-            add: Some(side(path, commit_version, add_dv)),
-            remove: Some(side(path, commit_version, removed_dv)),
-        }
+        let add = Some(side(path, commit_version, add_dv));
+        let remove = Some(side(path, commit_version, removed_dv));
+        TableChangesFileAction { add, remove }
     }
 
     /// Summarizes an action as `(path, add commit + dv, remove commit + dv)` for assertions.

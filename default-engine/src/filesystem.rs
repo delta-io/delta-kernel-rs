@@ -43,11 +43,9 @@ impl<E: TaskExecutor> ObjectStoreStorageHandler<E> {
         end: Option<&Url>,
         cancellation_token: Option<CancellationTokenRef>,
     ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
-        super::stream_future_to_cancellable_iter(
-            self.task_executor.clone(),
-            list_from_impl(self.inner.clone(), path.clone(), end.cloned()),
-            cancellation_token,
-        )
+        let task_executor = self.task_executor.clone();
+        let future = list_from_impl(self.inner.clone(), path.clone(), end.cloned());
+        super::stream_future_to_cancellable_iter(task_executor, future, cancellation_token)
     }
 }
 
@@ -204,8 +202,7 @@ async fn put_impl(
 /// Native async implementation for delete.
 async fn delete_impl(store: Arc<DynObjectStore>, path: Path) -> KernelResult<()> {
     match store.delete(&path).await {
-        Ok(()) => Ok(()),
-        Err(object_store::Error::NotFound { .. }) => Ok(()),
+        Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
         Err(e) => Err(e.into()),
     }
 }
@@ -257,11 +254,9 @@ impl<E: TaskExecutor> StorageHandler for ObjectStoreStorageHandler<E> {
         cancellation_token: Option<CancellationTokenRef>,
     ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
         let future = read_files_impl(self.inner.clone(), files, self.readahead);
-        let iter = super::stream_future_to_cancellable_iter(
-            self.task_executor.clone(),
-            future,
-            cancellation_token,
-        )?;
+        let task_executor = self.task_executor.clone();
+        let iter =
+            super::stream_future_to_cancellable_iter(task_executor, future, cancellation_token)?;
         Ok(iter)
     }
 
@@ -312,11 +307,11 @@ impl<E: TaskExecutor> StorageHandler for ObjectStoreStorageHandler<E> {
 ///   stored in your Cloud Storage buckets, which are ordered in the list lexicographically by
 ///   name."
 fn supports_ordered_listing(url: &Url) -> bool {
-    !((url.scheme() == "file")
-        // S3 Directory Buckets
-        || url.domain().map(|d| d.contains("--x-s3")).unwrap_or(false)
-        // S3 Directory Bucket Access Points
-        || url.domain().map(|d| d.contains("-xa-s3")).unwrap_or(false))
+    // S3 directory buckets and their access points do not guarantee ordered listings.
+    url.scheme() != "file"
+        && url
+            .domain()
+            .is_none_or(|d| !d.contains("--x-s3") && !d.contains("-xa-s3"))
 }
 
 #[cfg(test)]
@@ -480,8 +475,7 @@ mod tests {
         }
 
         let url = Url::from_directory_path(tmp.path()).unwrap();
-        let store = Arc::new(LocalFileSystem::new());
-        let engine = DefaultEngineBuilder::new(store).build();
+        let engine = DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build();
         let files = engine
             .storage_handler()
             .list_from(&url.join("_delta_log").unwrap().join("0").unwrap(), None)

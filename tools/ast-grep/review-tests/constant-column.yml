@@ -1,0 +1,8 @@
+id: constant-column
+valid:
+  - 'Expression::column(["a.b"])'
+  - 'Expression::column([NAME, field])'
+  - 'Expression::column([NAME, /* keep */ SIZE])'
+invalid:
+  - 'Expression::column([PATH])'
+  - 'Expression::column([STATS, NUM_RECORDS])'

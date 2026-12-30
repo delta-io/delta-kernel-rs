@@ -417,28 +417,18 @@ async fn load_only_snapshot_rejects_metadata_reads_and_log_maintenance(
     assert_eq!(rows, 0);
     let unsupported = format!("Feature '{feature}' is not supported");
     let reader = snapshot.reader();
-    assert_result_error_with_message(
-        reader.get_domain_metadata("app.domain", engine.as_ref()),
-        &unsupported,
-    );
-    assert_result_error_with_message(
-        reader.get_app_id_version("app", engine.as_ref()),
-        &unsupported,
-    );
+    let result = reader.get_domain_metadata("app.domain", engine.as_ref());
+    assert_result_error_with_message(result, &unsupported);
+    let result = reader.get_app_id_version("app", engine.as_ref());
+    assert_result_error_with_message(result, &unsupported);
     assert_result_error_with_message(reader.get_timestamp(engine.as_ref()), &unsupported);
-    assert_result_error_with_message(
-        snapshot.publish(engine.as_ref(), &FileSystemCommitter::new()),
-        &unsupported,
-    );
+    let result = snapshot.publish(engine.as_ref(), &FileSystemCommitter::new());
+    assert_result_error_with_message(result, &unsupported);
     assert_result_error_with_message(snapshot.clone().log_compaction_writer(0, 1), &unsupported);
-    assert_result_error_with_message(
-        snapshot.checkpoint(engine.as_ref(), None),
-        &format!("{unsupported} for writes"),
-    );
-    assert_result_error_with_message(
-        snapshot.write_checksum(engine.as_ref()),
-        &format!("{unsupported} for writes"),
-    );
+    let result = snapshot.checkpoint(engine.as_ref(), None);
+    assert_result_error_with_message(result, &format!("{unsupported} for writes"));
+    let result = snapshot.write_checksum(engine.as_ref());
+    assert_result_error_with_message(result, &format!("{unsupported} for writes"));
     Ok(())
 }
 
@@ -826,19 +816,18 @@ async fn snapshot_and_history_validate_retention_properties(
         source: Box::new(reason),
     });
     for result in [latest, explicit, refreshed] {
-        if let Some(expected) = &expected {
-            let error = result.expect_err("snapshot accepted an invalid retention interval");
-            let Error::Kernel(kernel_error) = &error else {
-                panic!("unexpected snapshot error: {error}");
-            };
-            let KernelError::ParseIntervalError(parse_error) = kernel_error.without_backtrace()
-            else {
-                panic!("unexpected snapshot error: {error}");
-            };
-            assert_eq!(parse_error, expected);
-        } else {
+        let Some(expected) = &expected else {
             assert_eq!(result?.metadata_configuration()[key], value);
-        }
+            continue;
+        };
+        let error = result.expect_err("snapshot accepted an invalid retention interval");
+        let Error::Kernel(kernel_error) = &error else {
+            panic!("unexpected snapshot error: {error}");
+        };
+        let KernelError::ParseIntervalError(parse_error) = kernel_error.without_backtrace() else {
+            panic!("unexpected snapshot error: {error}");
+        };
+        assert_eq!(parse_error, expected);
     }
 
     // WHEN: a newer metadata commit repairs the property
@@ -887,19 +876,18 @@ async fn snapshot_and_history_validate_retention_properties(
 
     // THEN: malformed v1 fails history processing. Fully valid histories succeed.
     for (operation, result) in results {
-        if let Some(expected) = &expected {
-            let error = result.expect_err("history accepted a malformed retention property");
-            let Error::Kernel(kernel_error) = &error else {
-                panic!("unexpected {operation} error: {error}");
-            };
-            let KernelError::ParseIntervalError(parse_error) = kernel_error.without_backtrace()
-            else {
-                panic!("unexpected {operation} error: {error}");
-            };
-            assert_eq!(parse_error, expected, "{operation}");
-        } else {
+        let Some(expected) = &expected else {
             result?;
-        }
+            continue;
+        };
+        let error = result.expect_err("history accepted a malformed retention property");
+        let Error::Kernel(kernel_error) = &error else {
+            panic!("unexpected {operation} error: {error}");
+        };
+        let KernelError::ParseIntervalError(parse_error) = kernel_error.without_backtrace() else {
+            panic!("unexpected {operation} error: {error}");
+        };
+        assert_eq!(parse_error, expected, "{operation}");
     }
     Ok(())
 }

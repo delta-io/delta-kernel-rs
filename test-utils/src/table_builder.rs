@@ -83,6 +83,7 @@ use delta_kernel_default_engine::executor::tokio::{
     TokioBackgroundExecutor, TokioMultiThreadExecutor,
 };
 use delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
+use itertools::Itertools;
 
 use crate::TransactionTestHelper;
 use crate::log_compaction::write_compaction_from_commits;
@@ -478,8 +479,7 @@ pub fn checkpoint_mid_crc_at_end_post_cleanup() -> LogState {
 /// Extract the version from a versioned log file. Returns `None` for unversioned
 /// files like `_last_checkpoint`.
 fn log_file_version(location: &Path) -> Option<u64> {
-    let filename = location.filename()?;
-    let (prefix, _) = filename.split_once('.')?;
+    let (prefix, _) = location.filename()?.split_once('.')?;
     prefix.parse::<u64>().ok()
 }
 
@@ -691,7 +691,7 @@ impl fmt::Display for FeatureSet {
         if self.table_properties.is_empty() {
             return write!(f, "empty");
         }
-        let props: Vec<_> = self
+        let props = self
             .table_properties
             .iter()
             .map(|(k, v)| {
@@ -702,8 +702,8 @@ impl fmt::Display for FeatureSet {
                     .unwrap_or(k);
                 format!("{short_key}={v}")
             })
-            .collect();
-        write!(f, "{}", props.join(", "))
+            .format(", ");
+        write!(f, "{props}")
     }
 }
 
@@ -789,11 +789,7 @@ impl TableConfig {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let joined = columns
-            .into_iter()
-            .map(Into::into)
-            .collect::<Vec<_>>()
-            .join(",");
+        let joined = columns.into_iter().map(Into::into).join(",");
         self.table_properties
             .push(("delta.dataSkippingStatsColumns".into(), joined));
         self
@@ -805,7 +801,7 @@ impl fmt::Display for TableConfig {
         if self.table_properties.is_empty() {
             return write!(f, "default");
         }
-        let props: Vec<_> = self
+        let props = self
             .table_properties
             .iter()
             .map(|(k, v)| {
@@ -815,8 +811,8 @@ impl fmt::Display for TableConfig {
                     .unwrap_or(k);
                 format!("{short_key}={v}")
             })
-            .collect();
-        write!(f, "{}", props.join(", "))
+            .format(", ");
+        write!(f, "{props}")
     }
 }
 
@@ -1326,9 +1322,8 @@ impl TestTableBuilder {
     async fn build_async(self, helper: &impl TransactionTestHelper) -> Result<TestTable> {
         let store: Arc<DynObjectStore> = Arc::new(InMemory::new());
         let table_root = "memory:///";
-        let executor = Arc::new(TokioMultiThreadExecutor::new(
-            tokio::runtime::Handle::current(),
-        ));
+        let handle = tokio::runtime::Handle::current();
+        let executor = Arc::new(TokioMultiThreadExecutor::new(handle));
         let engine = Arc::new(
             DefaultEngineBuilder::new(store.clone())
                 .with_task_executor(executor)
@@ -1535,8 +1530,7 @@ async fn write_data_commit<E: TaskExecutor>(
             if partition_set.contains(kernel_field.name().as_str()) {
                 continue;
             }
-            let data_type = arrow_field.data_type();
-            let values = generate_column(data_type, rows_per_file, base);
+            let values = generate_column(arrow_field.data_type(), rows_per_file, base);
             let values = if arrow_field.is_nullable() {
                 with_sparse_nulls(values, NULL_RATE_EVERY_NTH)
             } else {
@@ -1545,8 +1539,7 @@ async fn write_data_commit<E: TaskExecutor>(
             columns.push(values);
             data_fields.push(arrow_field.clone());
         }
-        let data_arrow_schema = ArrowSchema::new(data_fields);
-        let batch = RecordBatch::try_new(Arc::new(data_arrow_schema), columns)
+        let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(data_fields)), columns)
             .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
 
         let write_context = if partition_columns.is_empty() {
@@ -1908,8 +1901,7 @@ fn scalar_for_type(data_type: &DataType, seed: usize) -> Scalar {
                 }
                 PrimitiveType::Decimal(dt) => {
                     let scale_factor = 10i128.pow(dt.scale() as u32);
-                    let bits = seed as i128 * scale_factor;
-                    Scalar::decimal(bits, dt.precision(), dt.scale())
+                    Scalar::decimal(seed as i128 * scale_factor, dt.precision(), dt.scale())
                         .expect("test seed produced invalid decimal")
                 }
                 PrimitiveType::Void => panic!("void type is not a valid partition column"),
@@ -1934,8 +1926,7 @@ fn scalar_for_type(data_type: &DataType, seed: usize) -> Scalar {
                         | IntervalDayToSecondType::IntervalHourToMinute => 60_000_000,
                         _ => 1,
                     };
-                    let micros = seed as i64 * unit;
-                    Scalar::interval_day_time(micros, *dtype)
+                    Scalar::interval_day_time(seed as i64 * unit, *dtype)
                         .expect("test seed produced invalid interval day-time")
                 }
                 other => panic!("{other:?} is not a valid partition column type"),

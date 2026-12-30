@@ -231,8 +231,7 @@ async fn test_append_variant(
     fn variant_arrow_type_flipped() -> ArrowDataType {
         let metadata_field = Field::new("metadata", ArrowDataType::Binary, false);
         let value_field = Field::new("value", ArrowDataType::Binary, false);
-        let fields = vec![value_field, metadata_field];
-        ArrowDataType::Struct(fields.into())
+        ArrowDataType::Struct(vec![value_field, metadata_field].into())
     }
 
     // create a table with VARIANT column
@@ -1062,17 +1061,16 @@ async fn write_context_excludes_nested_void_from_physical_schema(
 
     // Physical schema struct should NOT contain the void field
     let s_field = physical.field("s").expect("s should exist in physical");
-    if let DataType::Struct(inner) = s_field.data_type() {
-        assert_eq!(
-            inner.fields().count(),
-            1,
-            "physical struct should have 1 field (void dropped)"
-        );
-        assert!(inner.field("a").is_some(), "non-void field should remain");
-        assert!(inner.field("b").is_none(), "void field should be dropped");
-    } else {
+    let DataType::Struct(inner) = s_field.data_type() else {
         panic!("s should be a struct type");
-    }
+    };
+    assert_eq!(
+        inner.fields().count(),
+        1,
+        "physical struct should have 1 field (void dropped)"
+    );
+    assert!(inner.field("a").is_some(), "non-void field should remain");
+    assert!(inner.field("b").is_none(), "void field should be dropped");
 
     Ok(())
 }
@@ -1114,15 +1112,14 @@ async fn write_transform_drops_nested_void_fields(
     // Physical schema should also not contain void
     let physical = wc.physical_data_schema();
     let s_field = physical.field("s").expect("s should exist in physical");
-    if let DataType::Struct(inner) = s_field.data_type() {
-        assert_eq!(inner.fields().count(), 1);
-        assert!(
-            inner.field("b").is_none(),
-            "void field b should be stripped"
-        );
-    } else {
+    let DataType::Struct(inner) = s_field.data_type() else {
         panic!("s should be struct");
-    }
+    };
+    assert_eq!(inner.fields().count(), 1);
+    assert!(
+        inner.field("b").is_none(),
+        "void field b should be stripped"
+    );
 
     Ok(())
 }

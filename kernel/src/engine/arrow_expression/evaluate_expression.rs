@@ -320,8 +320,7 @@ pub fn evaluate_expression(
             "Data type is required to evaluate struct patch expressions",
         )),
         (Predicate(pred), None | Some(&DataType::BOOLEAN)) => {
-            let result = evaluate_predicate(pred, batch, false)?;
-            Ok(Arc::new(result))
+            Ok(Arc::new(evaluate_predicate(pred, batch, false)?))
         }
         (Predicate(_), Some(data_type)) => Err(KernelError::generic(format!(
             "Predicate evaluation produces boolean output, but caller expects {data_type:?}"
@@ -441,8 +440,7 @@ pub fn evaluate_expression(
         ))),
         (Cast(c), result_type) => {
             let input = evaluate_expression(&c.expr, batch, None)?;
-            let output = evaluate_cast(c, &input)?;
-            validate_array_type(output, result_type)
+            validate_array_type(evaluate_cast(c, &input)?, result_type)
         }
         (CaseWhen(case_when), result_type) => evaluate_case_when(case_when, batch, result_type),
         (Unknown(name), _) => Err(KernelError::unsupported(format!(
@@ -600,10 +598,9 @@ fn evaluate_map_expression(
         .to_array(batch.num_rows());
     }
     let key_type = DataType::from(ArrayType::new(map_type.key_type().clone(), false));
-    let value_type = DataType::from(ArrayType::new(
-        map_type.value_type().clone(),
-        map_type.value_contains_null(),
-    ));
+    let element_type = map_type.value_type().clone();
+    let nullable = map_type.value_contains_null();
+    let value_type = DataType::from(ArrayType::new(element_type, nullable));
     let (keys, values): (Vec<_>, Vec<_>) =
         map.entries.iter().map(|(key, value)| (key, value)).unzip();
     let keys = evaluate_array_expression(keys, batch, Some(&key_type), normalize_map_strings)?;
@@ -635,11 +632,8 @@ fn evaluate_map_expression(
         vec![keys.values().clone(), values.values().clone()],
         None,
     )?;
-    let field = Arc::new(ArrowField::new(
-        MAP_ROOT_DEFAULT,
-        entries.data_type().clone(),
-        false,
-    ));
+    let entry_type = entries.data_type().clone();
+    let field = Arc::new(ArrowField::new(MAP_ROOT_DEFAULT, entry_type, false));
     let map = MapArray::try_new(field, keys.offsets().clone(), entries, None, false)?;
     validate_array_type(Arc::new(map), Some(&declared_type))
 }
@@ -917,10 +911,9 @@ fn align_comparison_operands(
     if left.data_type() == right.data_type() {
         return Ok((left, right));
     }
-    Ok((
-        arrow_convert_to_view_type(left)?,
-        arrow_convert_to_view_type(right)?,
-    ))
+    let left = arrow_convert_to_view_type(left)?;
+    let right = arrow_convert_to_view_type(right)?;
+    Ok((left, right))
 }
 
 /// True when both types are string layouts or both are binary layouts. A cast between them keeps
@@ -1278,67 +1271,56 @@ fn to_json_with_timestamp_formats(
     timestamp_formats: TimestampFormats,
 ) -> KernelResult<ArrayRef, ArrowError> {
     let (array_ref, _is_scalar) = input.get();
-    match array_ref.data_type() {
-        ArrowDataType::Struct(_) => {
-            let struct_array = array_ref.as_struct_opt().ok_or_else(|| {
-                ArrowError::InvalidArgumentError(format!(
-                    "Failed to convert {} to StructArray",
-                    array_ref.data_type(),
-                ))
-            })?;
+    let struct_array = array_ref.as_struct_opt().ok_or_else(|| {
+        let data_type = array_ref.data_type();
+        ArrowError::InvalidArgumentError(match data_type {
+            ArrowDataType::Struct(_) => format!("Failed to convert {data_type} to StructArray"),
+            _ => format!("TO_JSON can only be applied to struct arrays, got {data_type:?}"),
+        })
+    })?;
 
-            let num_rows = struct_array.len();
-            if num_rows == 0 {
-                return Ok(Arc::new(StringArray::from(Vec::<Option<String>>::new())));
-            }
-
-            // Create the encoder using make_encoder with "struct mode" (not "list mode")
-            let field = Arc::new(ArrowField::new_struct(
-                "root",
-                struct_array.fields().iter().cloned().collect_vec(),
-                true,
-            ));
-            let options = EncoderOptions::default()
-                .with_struct_mode(StructMode::ObjectOnly)
-                .with_timestamp_format(timestamp_formats.ntz.to_string())
-                .with_timestamp_tz_format(timestamp_formats.tz.to_string());
-            let mut encoder = make_encoder(&field, struct_array, &options)?;
-
-            // Pre-allocate the various buffers
-            const ROW_SIZE_ESTIMATE: usize = 64;
-            let mut data = Vec::with_capacity(num_rows * ROW_SIZE_ESTIMATE);
-            let mut offsets = Vec::with_capacity(num_rows + 1);
-            offsets.push(0);
-            let mut nulls = NullBufferBuilder::new(num_rows);
-
-            for i in 0..num_rows {
-                if struct_array.is_null(i) {
-                    nulls.append_null();
-                } else {
-                    encoder.encode(i, &mut data);
-                    nulls.append_non_null();
-                }
-
-                // We have to set a valid physical offset even if the entry was null.
-                // But it will refer to a 0-byte slice, since we didn't encode any new data.
-                let offset = i32::try_from(data.len()).map_err(|_| {
-                    ArrowError::InvalidArgumentError("Failed to convert offset".to_string())
-                })?;
-                offsets.push(offset);
-            }
-
-            let array = StringArray::try_new(
-                OffsetBuffer::new(offsets.into()),
-                data.into(),
-                nulls.finish(),
-            )?;
-            Ok(Arc::new(array))
-        }
-        _ => Err(ArrowError::InvalidArgumentError(format!(
-            "TO_JSON can only be applied to struct arrays, got {:?}",
-            array_ref.data_type()
-        ))),
+    let num_rows = struct_array.len();
+    if num_rows == 0 {
+        return Ok(Arc::new(StringArray::from(Vec::<Option<String>>::new())));
     }
+
+    // Create the encoder using make_encoder with "struct mode" (not "list mode")
+    let fields = struct_array.fields().iter().cloned().collect_vec();
+    let field = Arc::new(ArrowField::new_struct("root", fields, true));
+    let options = EncoderOptions::default()
+        .with_struct_mode(StructMode::ObjectOnly)
+        .with_timestamp_format(timestamp_formats.ntz.to_string())
+        .with_timestamp_tz_format(timestamp_formats.tz.to_string());
+    let mut encoder = make_encoder(&field, struct_array, &options)?;
+
+    // Pre-allocate the various buffers
+    const ROW_SIZE_ESTIMATE: usize = 64;
+    let mut data = Vec::with_capacity(num_rows * ROW_SIZE_ESTIMATE);
+    let mut offsets = Vec::with_capacity(num_rows + 1);
+    offsets.push(0);
+    let mut nulls = NullBufferBuilder::new(num_rows);
+
+    for i in 0..num_rows {
+        if struct_array.is_null(i) {
+            nulls.append_null();
+        } else {
+            encoder.encode(i, &mut data);
+            nulls.append_non_null();
+        }
+
+        // We have to set a valid physical offset even if the entry was null.
+        // But it will refer to a 0-byte slice, since we didn't encode any new data.
+        let offset = i32::try_from(data.len()).map_err(|_| {
+            ArrowError::InvalidArgumentError("Failed to convert offset".to_string())
+        })?;
+        offsets.push(offset);
+    }
+
+    Ok(Arc::new(StringArray::try_new(
+        OffsetBuffer::new(offsets.into()),
+        data.into(),
+        nulls.finish(),
+    )?))
 }
 
 /// Coalesce multiple arrays into one by selecting the first non-null value from each row.
@@ -1496,13 +1478,11 @@ fn evaluate_map_to_struct(
     let mut builders: Vec<Box<dyn ArrayBuilder>> = Vec::with_capacity(fields.len());
     let mut target_types: Vec<&PrimitiveType> = Vec::with_capacity(fields.len());
     for field in &fields {
-        let prim = match field.data_type() {
-            DataType::Primitive(p) => p,
-            other => {
-                return Err(KernelError::generic(format!(
-                    "MapToStruct only supports primitive target types, got {other:?}"
-                )));
-            }
+        let data_type = field.data_type();
+        let DataType::Primitive(prim) = data_type else {
+            return Err(KernelError::generic(format!(
+                "MapToStruct only supports primitive target types, got {data_type:?}"
+            )));
         };
         target_types.push(prim);
         let arrow_type = ArrowDataType::try_from_kernel(field.data_type())?;
@@ -1940,8 +1920,7 @@ mod tests {
 
         // Test missing output schema
         let patch = ExpressionStructPatchBuilder::new();
-        let expr4 = Expr::struct_patch(patch).unwrap();
-        let result4 = evaluate_expression(&expr4, &batch, None);
+        let result4 = evaluate_expression(&Expr::struct_patch(patch).unwrap(), &batch, None);
         assert_result_error_with_message(result4, "Data type is required");
     }
 
@@ -2358,10 +2337,8 @@ mod tests {
         let expr = Expr::binary(op, left, right);
         // A requested result type validates the output; it does not cast either operand.
         let result_type = declare_result_type.then_some(&common_type);
-        assert_result_error_with_message(
-            evaluate_expression(&expr, &batch, result_type),
-            "Invalid arithmetic operation",
-        );
+        let result = evaluate_expression(&expr, &batch, result_type);
+        assert_result_error_with_message(result, "Invalid arithmetic operation");
     }
 
     fn numeric_type_batch() -> RecordBatch {
@@ -2441,10 +2418,8 @@ mod tests {
     ) {
         let batch = create_test_batch();
         let pred = Pred::binary(op, left, right);
-        assert_result_error_with_message(
-            evaluate_predicate(&pred, &batch, false),
-            "Invalid comparison operation",
-        );
+        let result = evaluate_predicate(&pred, &batch, false);
+        assert_result_error_with_message(result, "Invalid comparison operation");
     }
 
     #[rstest]
@@ -2512,9 +2487,8 @@ mod tests {
         let scalars = elements
             .iter()
             .map(|e| e.map_or(Scalar::Null(DataType::INTEGER), Scalar::Integer));
-        let literal = Expr::Literal(Scalar::Array(
-            ArrayData::try_new(ArrayType::new(DataType::INTEGER, true), scalars).unwrap(),
-        ));
+        let array = ArrayData::try_new(ArrayType::new(DataType::INTEGER, true), scalars).unwrap();
+        let literal = Expr::Literal(Scalar::Array(array));
 
         let item = Arc::new(ArrowField::new("item", ArrowDataType::Int32, true));
         let list = ListArray::new(
@@ -2615,10 +2589,8 @@ mod tests {
     fn test_in_rejects_unsupported_operand_shapes(#[case] right: Expr) {
         let (.., batch) = in_element_sources(&[Some(1), Some(2)]);
         let pred = Pred::binary(BinaryPredicateOp::In, col!("n"), right);
-        assert_result_error_with_message(
-            evaluate_predicate(&pred, &batch, false),
-            "Invalid right value for (NOT) IN comparison",
-        );
+        let result = evaluate_predicate(&pred, &batch, false);
+        assert_result_error_with_message(result, "Invalid right value for (NOT) IN comparison");
     }
 
     fn bitmap_values_batch() -> RecordBatch {
@@ -3654,11 +3626,8 @@ mod tests {
             (Arc::new(key_field), keys),
             (Arc::new(value_field), values),
         ]);
-        let entries_field = Arc::new(ArrowField::new(
-            "key_value",
-            entries.data_type().clone(),
-            false,
-        ));
+        let entry_type = entries.data_type().clone();
+        let entries_field = Arc::new(ArrowField::new("key_value", entry_type, false));
         let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
         let nulls = valid.map(NullBuffer::from);
         let map = MapArray::new(entries_field, offsets, entries, nulls, false);
@@ -3714,8 +3683,7 @@ mod tests {
     ) {
         let batch = create_accessor_map_batch();
         let expr = Expr::map_len(input);
-        let result = evaluate_expression(&expr, &batch, result_type.as_ref());
-        assert_invalid_expression(&result);
+        assert_invalid_expression(&evaluate_expression(&expr, &batch, result_type.as_ref()));
     }
 
     #[rstest]
@@ -3792,8 +3760,7 @@ mod tests {
         #[case] key: Expr,
         #[case] expected: Vec<Option<bool>>,
     ) {
-        let pred = Pred::map_has_key(col!("m"), key);
-        let result = evaluate_predicate(&pred, &batch, false).unwrap();
+        let result = evaluate_predicate(&Pred::map_has_key(col!("m"), key), &batch, false).unwrap();
         let expected = BooleanArray::from(expected);
         assert_eq!(result, expected);
     }
@@ -3814,16 +3781,14 @@ mod tests {
         #[values(false, true)] inverted: bool,
     ) {
         let pred = Pred::map_has_key(map, key);
-        let result = evaluate_predicate(&pred, &batch, inverted);
-        assert_invalid_expression(&result);
+        assert_invalid_expression(&evaluate_predicate(&pred, &batch, inverted));
     }
 
     #[test]
     fn test_map_has_key_rejects_key_length_mismatch() {
         let batch = create_accessor_map_batch();
         let key: ArrayRef = Arc::new(StringArray::from(vec!["a"]));
-        let result = map_has_key(batch.column(0), &key);
-        assert_invalid_expression(&result);
+        assert_invalid_expression(&map_has_key(batch.column(0), &key));
     }
 
     // ==================== MapToStruct Tests ====================
@@ -4369,8 +4334,7 @@ mod tests {
         let output_schema = schema! { nullable "x": STRING };
         let result_type = DataType::from(output_schema);
         let expr = Expr::map_to_struct(col!("s"), MapToStructOptions::default());
-        let result = evaluate_expression(&expr, &batch, Some(&result_type));
-        assert_invalid_expression(&result);
+        assert_invalid_expression(&evaluate_expression(&expr, &batch, Some(&result_type)));
     }
 
     /// An empty-string map value casts via `empty_string_partition_cast`: `""` for string, empty
@@ -4717,8 +4681,7 @@ mod tests {
             nullable "other_column": LONG,
         });
 
-        let expr = col!("stats");
-        let result = evaluate_expression(&expr, &batch, Some(&logical_type));
+        let result = evaluate_expression(&col!("stats"), &batch, Some(&logical_type));
         assert_result_error_with_message(result, "Missing Struct fields");
     }
 
@@ -4740,8 +4703,7 @@ mod tests {
             nullable "b": LONG,
         });
 
-        let expr = col!("stats");
-        let result = evaluate_expression(&expr, &batch, Some(&logical_type));
+        let result = evaluate_expression(&col!("stats"), &batch, Some(&logical_type));
         assert_result_error_with_message(result, "Incorrect datatype");
     }
 
@@ -4763,8 +4725,7 @@ mod tests {
             nullable "b": LONG,
         });
 
-        let expr = col!("stats");
-        let result = evaluate_expression(&expr, &batch, Some(&logical_type));
+        let result = evaluate_expression(&col!("stats"), &batch, Some(&logical_type));
         assert!(result.is_ok());
     }
 
@@ -4869,10 +4830,8 @@ mod tests {
                 (col!("key"), col!("value")),
             ]
         };
-        let expr = Expr::map_from_entries(
-            MapType::new(DataType::STRING, DataType::STRING, nullable),
-            entries,
-        );
+        let map_type = MapType::new(DataType::STRING, DataType::STRING, nullable);
+        let expr = Expr::map_from_entries(map_type, entries);
         // WHEN: the evaluator receives no projection schema, including for zero input rows.
         let result = evaluate_expression(&expr, &batch, None).unwrap();
         // THEN: each row has the expected keys and values with the declared nullability.
@@ -4916,10 +4875,8 @@ mod tests {
         let indices = UInt32Array::from(vec![0; num_rows]);
         let values = take(&source, &indices, None).unwrap();
         let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
-        let expr = Expr::map_from_entries(
-            MapType::new(DataType::STRING, DataType::STRING, false),
-            [(lit("key"), col!("value"))],
-        );
+        let map_type = MapType::new(DataType::STRING, DataType::STRING, false);
+        let expr = Expr::map_from_entries(map_type, [(lit("key"), col!("value"))]);
 
         // WHEN: MAP normalizes the view values to Utf8.
         let result = evaluate_expression(&expr, &batch, None);
@@ -5331,9 +5288,8 @@ mod tests {
         );
         let message = err.to_string();
         assert!(message.contains(&strict_error), "{message}");
-        if let Some(bad_value) = bad_value {
-            assert!(message.contains(bad_value), "{message}");
-        }
+        let Some(bad_value) = bad_value else { return };
+        assert!(message.contains(bad_value), "{message}");
     }
 
     const HIDDEN_OVERFLOW: i64 = i32::MAX as i64 + 1;
@@ -5373,10 +5329,8 @@ mod tests {
     )]
     fn test_strict_cast_checks_stored_values(#[case] values: ArrayRef, #[case] target: DataType) {
         assert!(cast_column(values.clone(), target.clone(), CastMode::Safe).is_ok());
-        assert_result_error_with_message(
-            cast_column(values, target, CastMode::Strict),
-            "2147483648",
-        );
+        let result = cast_column(values, target, CastMode::Strict);
+        assert_result_error_with_message(result, "2147483648");
     }
 
     /// A strict cast checks values inside a struct, and its error names the offending value.
@@ -5692,10 +5646,8 @@ mod tests {
             let expected = match &expected {
                 Ok(expected) => expected,
                 Err(message) => {
-                    assert_result_error_with_message(
-                        evaluate_expression(&expr, &batch, None),
-                        message,
-                    );
+                    let result = evaluate_expression(&expr, &batch, None);
+                    assert_result_error_with_message(result, message);
                     continue;
                 }
             };

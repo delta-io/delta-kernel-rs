@@ -260,10 +260,9 @@ fn collect_checkpoint_metadata(
     metrics: &mut CheckpointMetrics,
 ) -> KernelResult<(Vec<Sidecar>, Option<CheckpointMetadata>)> {
     let schema = schema_ref! { (&SIDECAR_FIELD), (&CHECKPOINT_METADATA_FIELD) };
-    let predicate = Predicate::or(
-        col!(SIDECAR_NAME).is_not_null(),
-        col!(CHECKPOINT_METADATA_NAME).is_not_null(),
-    );
+    let is_sidecar = col!(SIDECAR_NAME).is_not_null();
+    let is_checkpoint_metadata = col!(CHECKPOINT_METADATA_NAME).is_not_null();
+    let predicate = Predicate::or(is_sidecar, is_checkpoint_metadata);
     let plan = match file_type {
         FileType::Parquet => PlanBuilder::scan_parquet([file.clone()], &[], schema),
         FileType::Json => PlanBuilder::scan_json([file.clone()], &[], schema),
@@ -276,14 +275,12 @@ fn collect_checkpoint_metadata(
         checkpoint_metadata: Option<CheckpointMetadata>,
     }
     metrics.metadata_query_calls += 1;
-    let rows: CheckpointRows =
-        exec.execute_plan_into(plan)
-            .map_err(|error| match error.without_backtrace() {
-                KernelError::ScalarConversion(_) => {
-                    KernelError::invalid_checkpoint(error.to_string())
-                }
-                _ => error,
-            })?;
+    let rows: CheckpointRows = exec.execute_plan_into(plan).map_err(|error| {
+        let KernelError::ScalarConversion(_) = error.without_backtrace() else {
+            return error;
+        };
+        KernelError::invalid_checkpoint(error.to_string())
+    })?;
     Ok((rows.sidecar, rows.checkpoint_metadata))
 }
 
@@ -295,6 +292,7 @@ mod tests {
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
+    use itertools::Itertools;
     use rstest::rstest;
 
     use super::*;
@@ -414,17 +412,15 @@ mod tests {
                     let mut batches = Vec::new();
                     for batch in data {
                         let batch = batch?;
-                        if let Some(rows_in_batch) = self.rows_in_batch {
-                            let batch = batch.try_into_record_batch()?;
-                            for row in (0..batch.num_rows()).step_by(rows_in_batch) {
-                                let len = rows_in_batch.min(batch.num_rows() - row);
-                                batches.push(Ok(Box::new(ArrowEngineData::new(
-                                    batch.slice(row, len),
-                                ))
-                                    as Box<dyn crate::EngineData>));
-                            }
-                        } else {
+                        let Some(rows_in_batch) = self.rows_in_batch else {
                             batches.push(Ok(batch));
+                            continue;
+                        };
+                        let batch = batch.try_into_record_batch()?;
+                        for row in (0..batch.num_rows()).step_by(rows_in_batch) {
+                            let len = rows_in_batch.min(batch.num_rows() - row);
+                            batches.push(Ok(Box::new(ArrowEngineData::new(batch.slice(row, len)))
+                                as Box<dyn crate::EngineData>));
                         }
                     }
                     if self.fail_query_once.swap(false, Ordering::Relaxed) {
@@ -1819,11 +1815,7 @@ mod tests {
     }
 
     fn write_checkpoint_actions(path: &Path, actions: &[serde_json::Value]) {
-        let content = actions
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
+        let content = actions.iter().join("\n");
         std::fs::write(path, content).unwrap();
     }
 }

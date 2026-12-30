@@ -382,9 +382,7 @@ mod tests {
     #[case::space_in_authority("s3://my bucket/a.parquet")]
     fn test_resolve_amt_location_rejects_unparseable_absolute(#[case] path: &str) {
         let table_root = Url::parse("memory:///table/").unwrap();
-        assert_result_error_with_message(
-            resolve_amt_location(path, &table_root),
-            "Failed to parse absolute AMT location",
-        );
+        let result = resolve_amt_location(path, &table_root);
+        assert_result_error_with_message(result, "Failed to parse absolute AMT location");
     }
 }

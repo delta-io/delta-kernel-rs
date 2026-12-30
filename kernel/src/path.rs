@@ -201,8 +201,7 @@ impl<Location: AsUrl> ParsedLogPath<Location> {
     /// Returns a log path for `location`, or `None` if it does not match the log path grammar.
     #[internal_api]
     pub(crate) fn new(location: Location) -> Option<ParsedLogPath<Location>> {
-        let url = location.as_url();
-        let mut path_segments = url.path_segments()?;
+        let mut path_segments = location.as_url().path_segments()?;
         #[allow(clippy::unwrap_used)]
         let filename = path_segments
             .next_back()
@@ -242,10 +241,9 @@ impl<Location: AsUrl> ParsedLogPath<Location> {
                 (false, false)
             }
         } else {
-            (
-                subdir == Some(DELTA_LOG_DIR) && !path_contains_delta_log_dir(path_segments),
-                false,
-            )
+            let in_delta_log_dir =
+                subdir == Some(DELTA_LOG_DIR) && !path_contains_delta_log_dir(path_segments);
+            (in_delta_log_dir, false)
         };
 
         // Parse the file type, based on the number of remaining parts
@@ -456,8 +454,7 @@ impl ParsedLogPath<Url> {
     #[allow(unused)]
     /// Create a new ParsedCommitPath<Url> for a new json commit file
     pub(crate) fn new_commit(table_root: &Url, version: Version) -> KernelResult<Self> {
-        let filename = published_commit_file_name(version);
-        let path = Self::create_path(table_root, filename)?;
+        let path = Self::create_path(table_root, published_commit_file_name(version))?;
         if !path.is_commit() {
             return Err(KernelError::internal_error(
                 "ParsedLogPath::new_commit created a non-commit path",
@@ -561,7 +558,7 @@ impl LogRoot {
     /// s3://bucket/table/_delta_log/)
     ///
     /// TODO: could take a `table_root: TableRoot`
-    pub(crate) fn new(mut table_root: Url) -> KernelResult<Self> {
+    pub(crate) fn try_new(mut table_root: Url) -> KernelResult<Self> {
         if !table_root.path().ends_with('/') {
             let new_path = format!("{}/", table_root.path());
             table_root.set_path(&new_path);
@@ -756,7 +753,7 @@ pub(crate) mod tests {
         #[values(false, true)] staged: bool,
     ) {
         // GIVEN: table-root and commit-root spellings and a published or staged commit.
-        let log_root = LogRoot::new(Url::parse(table_root).unwrap()).unwrap();
+        let log_root = LogRoot::try_new(Url::parse(table_root).unwrap()).unwrap();
         let filename = if staged {
             "00000000000000000001.00000000-0000-4000-8000-000000000001.json"
         } else {
@@ -878,8 +875,7 @@ pub(crate) mod tests {
         #[case] relative_path: &str,
         #[case] expected_file_type: LogPathFileType,
     ) {
-        let log_path = table_log_dir_url().join(relative_path).unwrap();
-        let parsed = ParsedLogPath::new(log_path)
+        let parsed = ParsedLogPath::new(table_log_dir_url().join(relative_path).unwrap())
             .unwrap_or_else(|| panic!("{relative_path} should parse to a known log path"));
         // Stored filename is the last path segment; only staged-commit cases include a parent dir.
         assert_eq!(
@@ -902,7 +898,7 @@ pub(crate) mod tests {
 
         // WHEN: create the commit path from the table root and from LogRoot.
         let log_path = ParsedLogPath::new_commit(&table_root_dir, version).unwrap();
-        let log_root_path = LogRoot::new(table_root_dir)
+        let log_root_path = LogRoot::try_new(table_root_dir)
             .unwrap()
             .new_commit_path(version)
             .unwrap();

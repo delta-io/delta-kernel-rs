@@ -1,0 +1,10 @@
+id: join-binding
+valid:
+  - 'let v: Vec<_> = it.collect(); let s = other.join(",");'
+  - 'let v: Vec<_> = it.collect(); if a { use_vec(v) } else { v.join(",") }'
+invalid:
+  - 'let v: Vec<String> = it.collect(); let s = v.join(",");'
+  - 'let v: Vec<&str> = it.collect_vec(); format!("[{}]", v.join(", "))'
+  - 'fn f() { let v: Vec<_> = it.collect(); (key, v.join(",")) }'
+  - 'let v: Vec<_> = it.collect(); send(key, v.join(",")).await.unwrap();'
+  - 'fn f() { let v: Vec<_> = it.collect(); write!(f, "{}", v.join(",")) }'

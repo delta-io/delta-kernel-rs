@@ -75,9 +75,8 @@ async fn setup() -> Result<TestSetup, TestError> {
     );
 
     let store = Arc::new(LocalFileSystem::new());
-    let executor = Arc::new(TokioMultiThreadExecutor::new(
-        tokio::runtime::Handle::current(),
-    ));
+    let handle = tokio::runtime::Handle::current();
+    let executor = Arc::new(TokioMultiThreadExecutor::new(handle));
     let engine = delta_kernel_default_engine::DefaultEngineBuilder::new(store)
         .with_task_executor(executor)
         .build();
@@ -113,11 +112,9 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::
 fn uc_committer(
     update_table_client: &Arc<InMemoryUpdateTableClient>,
 ) -> UCCommitter<InMemoryUpdateTableClient> {
-    UCCommitter::new(
-        update_table_client.clone(),
-        TABLE_ID,
-        TableIdentifier::new(TEST_CATALOG, TEST_SCHEMA, TEST_TABLE),
-    )
+    let client = update_table_client.clone();
+    let identifier = TableIdentifier::new(TEST_CATALOG, TEST_SCHEMA, TEST_TABLE);
+    UCCommitter::new(client, TABLE_ID, identifier)
 }
 
 /// Commits an empty transaction and reads the version ratified by the catalog.
@@ -230,10 +227,8 @@ async fn test_snapshot_from_catalog_response_with_published_commits(
         let staged_name = format!("{version:020}.{uuid}.json");
         let published_name = format!("{version:020}.json");
         if i <= last_published_idx {
-            std::fs::copy(
-                log_dir.join("_staged_commits").join(&staged_name),
-                log_dir.join(&published_name),
-            )?;
+            let source = log_dir.join("_staged_commits").join(&staged_name);
+            std::fs::copy(source, log_dir.join(&published_name))?;
         }
         let file_name = if published_names[i] {
             published_name
@@ -460,10 +455,8 @@ async fn test_published_snapshot_reads_after_staged_files_are_deleted(
     let log_dir = tmp_dir.path().join("_delta_log");
     for file in &snapshot.log_segment().listed.ascending_commit_files {
         if file.file_type == LogPathFileType::StagedCommit && file.version <= published_through {
-            std::fs::copy(
-                file.location.location.to_file_path().unwrap(),
-                log_dir.join(format!("{:020}.json", file.version)),
-            )?;
+            let source = file.location.location.to_file_path().unwrap();
+            std::fs::copy(source, log_dir.join(format!("{:020}.json", file.version)))?;
         }
     }
 
@@ -664,9 +657,8 @@ async fn test_append_scan_back_and_incremental_read(
     let table_uri = url::Url::from_directory_path(tmp.path()).map_err(|_| "invalid path")?;
 
     let store = Arc::new(LocalFileSystem::new());
-    let executor = Arc::new(TokioMultiThreadExecutor::new(
-        tokio::runtime::Handle::current(),
-    ));
+    let handle = tokio::runtime::Handle::current();
+    let executor = Arc::new(TokioMultiThreadExecutor::new(handle));
     let engine = Arc::new(
         delta_kernel_default_engine::DefaultEngineBuilder::new(store)
             .with_task_executor(executor)
@@ -730,12 +722,7 @@ async fn test_append_scan_back_and_incremental_read(
     let mut ids: Vec<i32> = v1_batches
         .iter()
         .flat_map(|b| {
-            let col = b
-                .column_by_name("id")
-                .expect("id column")
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .expect("id is int32");
+            let col = test_utils::get_column!(b, "id", Int32Array);
             col.values().to_vec()
         })
         .collect();

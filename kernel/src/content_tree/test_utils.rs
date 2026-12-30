@@ -172,8 +172,7 @@ pub(crate) fn entry_batch_with_stats(
     content_stats: &StructType,
     stats: Vec<Scalar>,
 ) -> Box<dyn EngineData> {
-    let column_type = ArrayType::new(content_stats.clone(), true);
-    let column = ArrayData::try_new(column_type, stats).unwrap();
+    let column = ArrayData::try_new(ArrayType::new(content_stats.clone(), true), stats).unwrap();
     let schema = ContentTreeNodeEntry::to_schema_with_content_stats(Some(content_stats.clone()));
     let field = schema.field(CONTENT_STATS_FIELD_NAME).unwrap().clone();
     entry_batch(engine, entries)

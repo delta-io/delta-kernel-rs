@@ -113,10 +113,9 @@ pub(super) fn build_remove_projection(
 ) -> Expression {
     // The protocol also requires tags for extended metadata. Kernel matches Spark by checking
     // only size and partition values.
-    let extended_file_metadata = Expression::from_pred(Predicate::and(
-        col!(SIZE_NAME).is_not_null(),
-        col!(FILE_CONSTANT_VALUES_NAME, PARTITION_VALUES_NAME).is_not_null(),
-    ));
+    let has_size = col!(SIZE_NAME).is_not_null();
+    let has_partitions = col!(FILE_CONSTANT_VALUES_NAME, PARTITION_VALUES_NAME).is_not_null();
+    let extended_file_metadata = Expression::from_pred(Predicate::and(has_size, has_partitions));
     // A struct patch follows input field order. Emit fields in Remove schema order so the
     // projection accepts scan metadata with reordered columns.
     Expression::struct_from(

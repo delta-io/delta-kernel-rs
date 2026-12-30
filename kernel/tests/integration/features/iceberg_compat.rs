@@ -33,6 +33,7 @@ use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::transaction::{Imperative, UpdateTableOperation};
 use delta_kernel::transforms::{SchemaTransform, transform_output_type};
 use delta_kernel::{Error, KernelError};
+use itertools::Itertools;
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::executor::tokio::{
     TokioBackgroundExecutor, TokioMultiThreadExecutor,
@@ -128,8 +129,6 @@ async fn snapshot_blocked_when_v3_schema_has_legacy_nested_ids() {
         }),
     ]
     .into_iter()
-    .map(|action| serde_json::to_string(&action).unwrap())
-    .collect::<Vec<_>>()
     .join("\n");
     add_commit(TABLE_ROOT, storage.as_ref(), 0, commit)
         .await
@@ -222,8 +221,6 @@ async fn v3_invalid_type_change_blocks_writes_but_not_snapshot_loading(
         }),
     ]
     .into_iter()
-    .map(|action| serde_json::to_string(&action).unwrap())
-    .collect::<Vec<_>>()
     .join("\n");
     add_commit(TABLE_ROOT, storage.as_ref(), 0, commit)
         .await
@@ -291,8 +288,6 @@ async fn v2_and_deletion_vectors_active_blocks_writes(helper: impl TransactionTe
         }),
     ]
     .into_iter()
-    .map(|action| serde_json::to_string(&action).unwrap())
-    .collect::<Vec<_>>()
     .join("\n");
     add_commit(TABLE_ROOT, storage.as_ref(), 0, commit)
         .await
@@ -585,12 +580,11 @@ async fn v3_e2e_partitioned_writes_with_field_ids(
     let expected_cm_mode = extra_props
         .iter()
         .find(|(k, _)| *k == "delta.columnMapping.mode")
-        .map(|(_, v)| match *v {
+        .map_or(ColumnMappingMode::Name, |(_, v)| match *v {
             "id" => ColumnMappingMode::Id,
             "name" => ColumnMappingMode::Name,
             other => panic!("unexpected column mapping mode {other:?}"),
-        })
-        .unwrap_or(ColumnMappingMode::Name);
+        });
     assert_eq!(cm_mode, expected_cm_mode);
 
     // === Per-data-file validations ===
@@ -687,11 +681,8 @@ fn complex_nested_data_type() -> DataType {
         nullable "inner_map": { [ nullable INTEGER ] => nullable INTEGER },
         nullable "n": INTEGER,
     };
-    DataType::from(MapType::new(
-        ArrayType::new(DataType::INTEGER, true),
-        inner_struct,
-        true,
-    ))
+    let key_type = ArrayType::new(DataType::INTEGER, true);
+    DataType::from(MapType::new(key_type, inner_struct, true))
 }
 
 const ROWS_PER_PARTITION: i32 = 3;
@@ -718,9 +709,8 @@ fn build_data_batch(random_seed: i32) -> RecordBatch {
             .map(|i| random_seed + i)
             .collect::<Vec<_>>(),
     ));
-    let bool_col: ArrayRef = Arc::new(BooleanArray::from(
-        (0..rows).map(|i| i % 2 == 0).collect::<Vec<_>>(),
-    ));
+    let bool_values = (0..rows).map(|i| i % 2 == 0).collect::<Vec<_>>();
+    let bool_col: ArrayRef = Arc::new(BooleanArray::from(bool_values));
     let byte_col: ArrayRef = Arc::new(Int8Array::from(
         (0..ROWS_PER_PARTITION)
             .map(|i| (random_seed + i) as i8)
@@ -761,9 +751,8 @@ fn build_data_batch(random_seed: i32) -> RecordBatch {
             .map(|i| format!("s-{random_seed}-{i}"))
             .collect::<Vec<_>>(),
     ));
-    let binary_col: ArrayRef = Arc::new(BinaryArray::from_iter_values(
-        (0..rows).map(|i| vec![(random_seed as u8).wrapping_add(i as u8)]),
-    ));
+    let binary_values = (0..rows).map(|i| vec![(random_seed as u8).wrapping_add(i as u8)]);
+    let binary_col: ArrayRef = Arc::new(BinaryArray::from_iter_values(binary_values));
     // Days since 1970-01-01.
     let date_col: ArrayRef = Arc::new(Date32Array::from(
         (0..ROWS_PER_PARTITION)
@@ -819,9 +808,8 @@ fn build_all_null_variant_array(rows: usize) -> ArrayRef {
     let value_arr: ArrayRef = Arc::new(BinaryArray::from(value_bytes));
     let arrow_variant: ArrowDataType =
         ArrowDataType::try_from_kernel(&DataType::unshredded_variant()).unwrap();
-    let fields = match arrow_variant {
-        ArrowDataType::Struct(fields) => fields,
-        _ => panic!("variant arrow type must be struct"),
+    let ArrowDataType::Struct(fields) = arrow_variant else {
+        panic!("variant arrow type must be struct")
     };
     Arc::new(
         StructArray::try_new(fields, vec![metadata_arr, value_arr], Some(null_bitmap)).unwrap(),
@@ -1108,14 +1096,10 @@ impl<'a> SchemaTransform<'a> for ExpectedFieldIdMap {
             // Each key is a relative path rooted at the field's physical name, e.g.
             // `<phys>.key`, `<phys>.key.element`. We translate it to its corresponding
             // `parquet_schema_path`.
-            for (physical_nested_path, value) in obj {
-                if let Some(id) = value.as_i64() {
-                    self.expected.insert(
-                        translate_nested_path(&field_parquet_schema_path, physical_nested_path),
-                        id,
-                    );
-                }
-            }
+            self.expected.extend(obj.iter().filter_map(|(path, value)| {
+                let id = value.as_i64()?;
+                Some((translate_nested_path(&field_parquet_schema_path, path), id))
+            }));
         }
         self.recurse_into_struct_field(field);
         self.parquet_schema_path_stack.pop();
@@ -1225,11 +1209,8 @@ fn verify_scan_contents(
             .expect("complex column missing");
 
         for i in 0..batch.num_rows() {
-            rows.push((
-                region_arr.value(i).to_string(),
-                int_arr.value(i),
-                bool_arr.value(i),
-            ));
+            let region = region_arr.value(i).to_string();
+            rows.push((region, int_arr.value(i), bool_arr.value(i)));
             if variant_arr.is_null(i) {
                 variant_null_count += 1;
             }
@@ -1247,9 +1228,8 @@ fn verify_scan_contents(
     let mut expected: Vec<(String, i32, bool)> = Vec::new();
     for random_seed in 0..4_i32 {
         for region in PARTITION_REGIONS {
-            for i in 0..ROWS_PER_PARTITION {
-                expected.push((region.to_string(), random_seed + i, i % 2 == 0));
-            }
+            let row = |i| (region.to_string(), random_seed + i, i % 2 == 0);
+            expected.extend((0..ROWS_PER_PARTITION).map(row));
         }
     }
     expected.sort();

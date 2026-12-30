@@ -30,8 +30,8 @@ use delta_kernel::object_store::ObjectStoreExt as _;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::scan::{PartitionValuesOptions, StatsOptions, scan_row_schema};
 use delta_kernel::schema::{DataType, MapType, schema_ref};
+use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
-use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
 use delta_kernel::{
     Engine, Expression as Expr, KernelError, KernelResult, Predicate as Pred, Snapshot,
 };
@@ -656,12 +656,8 @@ fn apply_path_dv(
         &base_row.schema(),
         &vec![base_row.clone(); file_actions.len()],
     )?;
-    let paths = Arc::new(StringArray::from(
-        file_actions
-            .iter()
-            .map(|file| file.path)
-            .collect::<Vec<_>>(),
-    ));
+    let files = file_actions.iter().map(|file| file.path).collect_vec();
+    let paths = Arc::new(StringArray::from(files));
     let batch = replace_column(&batch, "path", paths);
 
     let paths_or_inline_dvs = file_actions
@@ -859,10 +855,8 @@ async fn commit_validates_staged_remove_fields(
             (true, "path must not be empty") => "RemoveFile for '' has an empty path",
             _ => expected_error,
         };
-        assert_result_error_with_message(
-            helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state),
-            message,
-        );
+        let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state);
+        assert_result_error_with_message(result, message);
     } else {
         let snapshot = helper
             .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
@@ -925,132 +919,125 @@ async fn test_remove_files_adds_expected_entries(
 
     let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
-    match result {
-        CommitResult::Committed(committed) => {
-            let commit_version = committed.commit_version();
+    let commit_version = result.unwrap_committed().commit_version();
 
-            // Read the commit log directly to verify remove actions
-            let commit_path = tmp_table_path.join(format!("_delta_log/{commit_version:020}.json"));
-            let commit_content = std::fs::read_to_string(commit_path).map_err(KernelError::from)?;
+    // Read the commit log directly to verify remove actions
+    let commit_path = tmp_table_path.join(format!("_delta_log/{commit_version:020}.json"));
+    let commit_content = std::fs::read_to_string(commit_path).map_err(KernelError::from)?;
 
-            let parsed_commits: Vec<_> = Deserializer::from_str(&commit_content)
-                .into_iter::<serde_json::Value>()
-                .try_collect()
-                .map_err(KernelError::from)?;
+    let parsed_commits: Vec<_> = Deserializer::from_str(&commit_content)
+        .into_iter::<serde_json::Value>()
+        .try_collect()
+        .map_err(KernelError::from)?;
 
-            // Verify we have at least commitInfo and remove actions
-            assert!(
-                parsed_commits.len() >= 2,
-                "Expected at least 2 actions (commitInfo + remove)"
-            );
+    // Verify we have at least commitInfo and remove actions
+    assert!(
+        parsed_commits.len() >= 2,
+        "Expected at least 2 actions (commitInfo + remove)"
+    );
 
-            // Extract the commitInfo timestamp to validate against deletionTimestamp
-            let commit_info_action = parsed_commits
-                .iter()
-                .find(|action| action.get("commitInfo").is_some())
-                .expect("Missing commitInfo action");
-            let commit_info = &commit_info_action["commitInfo"];
-            let commit_timestamp = commit_info["timestamp"]
-                .as_i64()
-                .expect("Missing timestamp in commitInfo");
+    // Extract the commitInfo timestamp to validate against deletionTimestamp
+    let commit_info_action = parsed_commits
+        .iter()
+        .find(|action| action.get("commitInfo").is_some())
+        .expect("Missing commitInfo action");
+    let commit_info = &commit_info_action["commitInfo"];
+    let commit_timestamp = commit_info["timestamp"]
+        .as_i64()
+        .expect("Missing timestamp in commitInfo");
 
-            // Verify remove actions
-            let remove_actions: Vec<_> = parsed_commits
-                .iter()
-                .filter(|action| action.get("remove").is_some())
-                .collect();
+    // Verify remove actions
+    let remove_actions: Vec<_> = parsed_commits
+        .iter()
+        .filter(|action| action.get("remove").is_some())
+        .collect();
 
-            assert!(
-                !remove_actions.is_empty(),
-                "Expected at least one remove action"
-            );
+    assert!(
+        !remove_actions.is_empty(),
+        "Expected at least one remove action"
+    );
 
-            assert_eq!(remove_actions.len(), 1);
-            let remove_action = remove_actions[0];
-            let remove = &remove_action["remove"];
+    assert_eq!(remove_actions.len(), 1);
+    let remove = &remove_actions[0]["remove"];
 
-            // path (required)
-            assert!(remove.get("path").is_some(), "Missing path field");
-            let path = remove["path"].as_str().expect("path should be a string");
-            assert_eq!(
-                path,
-                "part-00000-fae5310a-a37d-4e51-827b-c3d5516560ca-c000.snappy.parquet"
-            );
+    // path (required)
+    assert!(remove.get("path").is_some(), "Missing path field");
+    let path = remove["path"].as_str().expect("path should be a string");
+    assert_eq!(
+        path,
+        "part-00000-fae5310a-a37d-4e51-827b-c3d5516560ca-c000.snappy.parquet"
+    );
 
-            // dataChange (required)
-            assert_eq!(remove["dataChange"].as_bool(), Some(true));
+    // dataChange (required)
+    assert_eq!(remove["dataChange"].as_bool(), Some(true));
 
-            // deletionTimestamp (optional) - should match commit timestamp
-            let deletion_timestamp = remove["deletionTimestamp"]
-                .as_i64()
-                .expect("Missing deletionTimestamp");
-            assert_eq!(
-                deletion_timestamp, commit_timestamp,
-                "deletionTimestamp should match commit timestamp"
-            );
+    // deletionTimestamp (optional) - should match commit timestamp
+    let deletion_timestamp = remove["deletionTimestamp"]
+        .as_i64()
+        .expect("Missing deletionTimestamp");
+    assert_eq!(
+        deletion_timestamp, commit_timestamp,
+        "deletionTimestamp should match commit timestamp"
+    );
 
-            // extendedFileMetadata (optional)
-            assert_eq!(remove["extendedFileMetadata"].as_bool(), Some(true));
+    // extendedFileMetadata (optional)
+    assert_eq!(remove["extendedFileMetadata"].as_bool(), Some(true));
 
-            // partitionValues (optional)
-            let partition_vals = remove["partitionValues"]
-                .as_object()
-                .expect("Missing partitionValues");
-            assert_eq!(partition_vals.len(), 0);
+    // partitionValues (optional)
+    let partition_vals = remove["partitionValues"]
+        .as_object()
+        .expect("Missing partitionValues");
+    assert_eq!(partition_vals.len(), 0);
 
-            // size (optional)
-            let size = remove["size"].as_i64().expect("Missing size");
-            assert_eq!(size, 635);
+    // size (optional)
+    let size = remove["size"].as_i64().expect("Missing size");
+    assert_eq!(size, 635);
 
-            // stats (optional)
-            let stats = remove["stats"].as_str().expect("Missing stats");
-            let stats_json: serde_json::Value =
-                serde_json::from_str(stats).map_err(KernelError::from)?;
-            assert_eq!(stats_json[NUM_RECORDS], 10);
+    // stats (optional)
+    let stats = remove["stats"].as_str().expect("Missing stats");
+    let stats_json: serde_json::Value = serde_json::from_str(stats).map_err(KernelError::from)?;
+    assert_eq!(stats_json[NUM_RECORDS], 10);
 
-            // tags (optional)
-            let tags = remove["tags"].as_object().expect("Missing tags");
-            assert_eq!(
-                tags.get("INSERTION_TIME").and_then(|v| v.as_str()),
-                Some("1677811178336000")
-            );
-            assert_eq!(
-                tags.get("MIN_INSERTION_TIME").and_then(|v| v.as_str()),
-                Some("1677811178336000")
-            );
-            assert_eq!(
-                tags.get("MAX_INSERTION_TIME").and_then(|v| v.as_str()),
-                Some("1677811178336000")
-            );
-            assert_eq!(
-                tags.get("OPTIMIZE_TARGET_SIZE").and_then(|v| v.as_str()),
-                Some("268435456")
-            );
+    // tags (optional)
+    let tags = remove["tags"].as_object().expect("Missing tags");
+    assert_eq!(
+        tags.get("INSERTION_TIME").and_then(|v| v.as_str()),
+        Some("1677811178336000")
+    );
+    assert_eq!(
+        tags.get("MIN_INSERTION_TIME").and_then(|v| v.as_str()),
+        Some("1677811178336000")
+    );
+    assert_eq!(
+        tags.get("MAX_INSERTION_TIME").and_then(|v| v.as_str()),
+        Some("1677811178336000")
+    );
+    assert_eq!(
+        tags.get("OPTIMIZE_TARGET_SIZE").and_then(|v| v.as_str()),
+        Some("268435456")
+    );
 
-            // deletionVector (optional)
-            let dv = remove["deletionVector"]
-                .as_object()
-                .expect("Missing deletionVector");
-            assert_eq!(dv.get("storageType").and_then(|v| v.as_str()), Some("u"));
-            assert_eq!(
-                dv.get("pathOrInlineDv").and_then(|v| v.as_str()),
-                Some("vBn[lx{q8@P<9BNH/isA")
-            );
-            assert_eq!(dv.get("offset").and_then(|v| v.as_i64()), Some(1));
-            assert_eq!(dv.get("sizeInBytes").and_then(|v| v.as_i64()), Some(36));
-            assert_eq!(dv.get("cardinality").and_then(|v| v.as_i64()), Some(2));
+    // deletionVector (optional)
+    let dv = remove["deletionVector"]
+        .as_object()
+        .expect("Missing deletionVector");
+    assert_eq!(dv.get("storageType").and_then(|v| v.as_str()), Some("u"));
+    assert_eq!(
+        dv.get("pathOrInlineDv").and_then(|v| v.as_str()),
+        Some("vBn[lx{q8@P<9BNH/isA")
+    );
+    assert_eq!(dv.get("offset").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(dv.get("sizeInBytes").and_then(|v| v.as_i64()), Some(36));
+    assert_eq!(dv.get("cardinality").and_then(|v| v.as_i64()), Some(2));
 
-            // Row tracking fields should be absent as the feature is was not enabled on writing
-            // row_tracking tests cover having these populated.
-            assert!(remove.get("baseRowId").is_none());
-            assert!(remove.get("defaultRowCommitVersion").is_none());
+    // Row tracking fields should be absent as the feature is was not enabled on writing
+    // row_tracking tests cover having these populated.
+    assert!(remove.get("baseRowId").is_none());
+    assert!(remove.get("defaultRowCommitVersion").is_none());
 
-            // Kernel never populates adaptive-metadata-tree back references on writes, so a
-            // classic remove must emit the field as null (omitted from the JSON commit).
-            assert!(remove.get("backReference").is_none());
-        }
-        _ => panic!("Transaction should be committed"),
-    }
+    // Kernel never populates adaptive-metadata-tree back references on writes, so a
+    // classic remove must emit the field as null (omitted from the JSON commit).
+    assert!(remove.get("backReference").is_none());
 
     Ok(())
 }
@@ -1256,242 +1243,235 @@ async fn test_update_deletion_vectors_adds_expected_entries(
     // Commit the transaction
     let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
-    match result {
-        CommitResult::Committed(committed) => {
-            let commit_version = committed.commit_version();
+    let commit_version = result.unwrap_committed().commit_version();
 
-            // Read the original version 1 log to get original file metadata
-            let original_log_path = tmp_table_path.join("_delta_log/00000000000000000001.json");
-            let original_log_content =
-                std::fs::read_to_string(original_log_path).map_err(KernelError::from)?;
-            let original_commits: Vec<_> = Deserializer::from_str(&original_log_content)
-                .into_iter::<serde_json::Value>()
-                .try_collect()
-                .map_err(KernelError::from)?;
+    // Read the original version 1 log to get original file metadata
+    let original_log_path = tmp_table_path.join("_delta_log/00000000000000000001.json");
+    let original_log_content =
+        std::fs::read_to_string(original_log_path).map_err(KernelError::from)?;
+    let original_commits: Vec<_> = Deserializer::from_str(&original_log_content)
+        .into_iter::<serde_json::Value>()
+        .try_collect()
+        .map_err(KernelError::from)?;
 
-            let file_path = "part-00000-fae5310a-a37d-4e51-827b-c3d5516560ca-c000.snappy.parquet";
+    let file_path = "part-00000-fae5310a-a37d-4e51-827b-c3d5516560ca-c000.snappy.parquet";
 
-            // Extract original file metadata from version 1
-            let original_add = original_commits
-                .iter()
-                .find(|action| {
-                    action
-                        .get("add")
-                        .and_then(|add| add.get("path").and_then(|p| p.as_str()))
-                        == Some(file_path)
-                })
-                .expect("Missing original add action in version 1")
+    // Extract original file metadata from version 1
+    let original_add = original_commits
+        .iter()
+        .find(|action| {
+            action
                 .get("add")
-                .expect("Should have add field");
+                .and_then(|add| add.get("path").and_then(|p| p.as_str()))
+                == Some(file_path)
+        })
+        .expect("Missing original add action in version 1")
+        .get("add")
+        .expect("Should have add field");
 
-            let original_size = original_add["size"]
-                .as_i64()
-                .expect("Original add action should have size");
-            let original_partition_values = original_add["partitionValues"]
-                .as_object()
-                .expect("Original add action should have partitionValues");
-            let original_tags = original_add.get("tags");
+    let original_size = original_add["size"]
+        .as_i64()
+        .expect("Original add action should have size");
+    let original_partition_values = original_add["partitionValues"]
+        .as_object()
+        .expect("Original add action should have partitionValues");
+    let original_tags = original_add.get("tags");
 
-            // Read the commit log directly
-            let commit_path = tmp_table_path.join(format!("_delta_log/{commit_version:020}.json"));
-            let commit_content = std::fs::read_to_string(commit_path).map_err(KernelError::from)?;
+    // Read the commit log directly
+    let commit_path = tmp_table_path.join(format!("_delta_log/{commit_version:020}.json"));
+    let commit_content = std::fs::read_to_string(commit_path).map_err(KernelError::from)?;
 
-            let parsed_commits: Vec<_> = Deserializer::from_str(&commit_content)
-                .into_iter::<serde_json::Value>()
-                .try_collect()
-                .map_err(KernelError::from)?;
+    let parsed_commits: Vec<_> = Deserializer::from_str(&commit_content)
+        .into_iter::<serde_json::Value>()
+        .try_collect()
+        .map_err(KernelError::from)?;
 
-            // Should have commitInfo, remove, and add actions
-            assert!(
-                parsed_commits.len() >= 3,
-                "Expected at least 3 actions (commitInfo + remove + add), got {}",
-                parsed_commits.len()
-            );
+    // Should have commitInfo, remove, and add actions
+    assert!(
+        parsed_commits.len() >= 3,
+        "Expected at least 3 actions (commitInfo + remove + add), got {}",
+        parsed_commits.len()
+    );
 
-            // Extract commitInfo timestamp
-            let commit_info_action = parsed_commits
-                .iter()
-                .find(|action| action.get("commitInfo").is_some())
-                .expect("Missing commitInfo action");
-            let commit_info = &commit_info_action["commitInfo"];
-            let commit_timestamp = commit_info["timestamp"]
-                .as_i64()
-                .expect("Missing timestamp in commitInfo");
+    // Extract commitInfo timestamp
+    let commit_info_action = parsed_commits
+        .iter()
+        .find(|action| action.get("commitInfo").is_some())
+        .expect("Missing commitInfo action");
+    let commit_info = &commit_info_action["commitInfo"];
+    let commit_timestamp = commit_info["timestamp"]
+        .as_i64()
+        .expect("Missing timestamp in commitInfo");
 
-            // Verify remove action contains OLD DV information
-            let remove_actions: Vec<_> = parsed_commits
-                .iter()
-                .filter(|action| action.get("remove").is_some())
-                .collect();
+    // Verify remove action contains OLD DV information
+    let remove_actions: Vec<_> = parsed_commits
+        .iter()
+        .filter(|action| action.get("remove").is_some())
+        .collect();
 
-            assert_eq!(
-                remove_actions.len(),
-                1,
-                "Expected exactly one remove action"
-            );
+    assert_eq!(
+        remove_actions.len(),
+        1,
+        "Expected exactly one remove action"
+    );
 
-            let remove_action = remove_actions[0];
-            let remove = &remove_action["remove"];
+    let remove = &remove_actions[0]["remove"];
 
-            assert_eq!(
-                remove["path"].as_str(),
-                Some(file_path),
-                "Remove path should match"
-            );
-            assert_eq!(remove["dataChange"].as_bool(), Some(data_change));
-            assert_eq!(
-                remove["deletionTimestamp"].as_i64(),
-                Some(commit_timestamp),
-                "deletionTimestamp should match commit timestamp"
-            );
+    assert_eq!(
+        remove["path"].as_str(),
+        Some(file_path),
+        "Remove path should match"
+    );
+    assert_eq!(remove["dataChange"].as_bool(), Some(data_change));
+    assert_eq!(
+        remove["deletionTimestamp"].as_i64(),
+        Some(commit_timestamp),
+        "deletionTimestamp should match commit timestamp"
+    );
 
-            // Verify OLD deletion vector in remove action
-            let old_dv = remove["deletionVector"]
-                .as_object()
-                .expect("Remove action should have deletionVector");
-            assert_eq!(
-                old_dv.get("storageType").and_then(|v| v.as_str()),
-                Some("u"),
-                "Old DV storage type should be 'u'"
-            );
-            assert_eq!(
-                old_dv.get("pathOrInlineDv").and_then(|v| v.as_str()),
-                Some("vBn[lx{q8@P<9BNH/isA"),
-                "Old DV path should match original"
-            );
-            assert_eq!(
-                old_dv.get("offset").and_then(|v| v.as_i64()),
-                Some(1),
-                "Old DV offset should be 1"
-            );
-            assert_eq!(
-                old_dv.get("sizeInBytes").and_then(|v| v.as_i64()),
-                Some(36),
-                "Old DV size should be 36"
-            );
-            assert_eq!(
-                old_dv.get("cardinality").and_then(|v| v.as_i64()),
-                Some(2),
-                "Old DV cardinality should be 2"
-            );
+    // Verify OLD deletion vector in remove action
+    let old_dv = remove["deletionVector"]
+        .as_object()
+        .expect("Remove action should have deletionVector");
+    assert_eq!(
+        old_dv.get("storageType").and_then(|v| v.as_str()),
+        Some("u"),
+        "Old DV storage type should be 'u'"
+    );
+    assert_eq!(
+        old_dv.get("pathOrInlineDv").and_then(|v| v.as_str()),
+        Some("vBn[lx{q8@P<9BNH/isA"),
+        "Old DV path should match original"
+    );
+    assert_eq!(
+        old_dv.get("offset").and_then(|v| v.as_i64()),
+        Some(1),
+        "Old DV offset should be 1"
+    );
+    assert_eq!(
+        old_dv.get("sizeInBytes").and_then(|v| v.as_i64()),
+        Some(36),
+        "Old DV size should be 36"
+    );
+    assert_eq!(
+        old_dv.get("cardinality").and_then(|v| v.as_i64()),
+        Some(2),
+        "Old DV cardinality should be 2"
+    );
 
-            // Verify file metadata is preserved in remove action
-            let remove_size = remove["size"]
-                .as_i64()
-                .expect("Remove action should have size");
-            let remove_partition_values = remove["partitionValues"]
-                .as_object()
-                .expect("Remove action should have partitionValues");
-            let remove_tags = remove.get("tags");
+    // Verify file metadata is preserved in remove action
+    let remove_size = remove["size"]
+        .as_i64()
+        .expect("Remove action should have size");
+    let remove_partition_values = remove["partitionValues"]
+        .as_object()
+        .expect("Remove action should have partitionValues");
+    let remove_tags = remove.get("tags");
 
-            // Verify add action contains NEW DV information
-            let add_actions: Vec<_> = parsed_commits
-                .iter()
-                .filter(|action| action.get("add").is_some())
-                .collect();
+    // Verify add action contains NEW DV information
+    let add_actions: Vec<_> = parsed_commits
+        .iter()
+        .filter(|action| action.get("add").is_some())
+        .collect();
 
-            assert_eq!(add_actions.len(), 1, "Expected exactly one add action");
+    assert_eq!(add_actions.len(), 1, "Expected exactly one add action");
 
-            let add_action = add_actions[0];
-            let add = &add_action["add"];
+    let add = &add_actions[0]["add"];
 
-            assert_eq!(
-                add["path"].as_str(),
-                Some(file_path),
-                "Add path should match"
-            );
-            assert_eq!(add["dataChange"].as_bool(), Some(data_change));
+    assert_eq!(
+        add["path"].as_str(),
+        Some(file_path),
+        "Add path should match"
+    );
+    assert_eq!(add["dataChange"].as_bool(), Some(data_change));
 
-            // Verify NEW deletion vector in add action
-            let new_dv = add["deletionVector"]
-                .as_object()
-                .expect("Add action should have deletionVector");
-            assert_eq!(
-                new_dv.get("storageType").and_then(|v| v.as_str()),
-                Some("u"),
-                "New DV storage type should be 'u'"
-            );
-            assert_eq!(
-                new_dv.get("pathOrInlineDv").and_then(|v| v.as_str()),
-                Some("cd^-aqEH.-t@S}K{vb[*k^"),
-                "New DV path should match updated value"
-            );
-            assert_eq!(
-                new_dv.get("offset").and_then(|v| v.as_i64()),
-                Some(10),
-                "New DV offset should be 10"
-            );
-            assert_eq!(
-                new_dv.get("sizeInBytes").and_then(|v| v.as_i64()),
-                Some(40),
-                "New DV size should be 40"
-            );
-            assert_eq!(
-                new_dv.get("cardinality").and_then(|v| v.as_i64()),
-                Some(3),
-                "New DV cardinality should be 3"
-            );
+    // Verify NEW deletion vector in add action
+    let new_dv = add["deletionVector"]
+        .as_object()
+        .expect("Add action should have deletionVector");
+    assert_eq!(
+        new_dv.get("storageType").and_then(|v| v.as_str()),
+        Some("u"),
+        "New DV storage type should be 'u'"
+    );
+    assert_eq!(
+        new_dv.get("pathOrInlineDv").and_then(|v| v.as_str()),
+        Some("cd^-aqEH.-t@S}K{vb[*k^"),
+        "New DV path should match updated value"
+    );
+    assert_eq!(
+        new_dv.get("offset").and_then(|v| v.as_i64()),
+        Some(10),
+        "New DV offset should be 10"
+    );
+    assert_eq!(
+        new_dv.get("sizeInBytes").and_then(|v| v.as_i64()),
+        Some(40),
+        "New DV size should be 40"
+    );
+    assert_eq!(
+        new_dv.get("cardinality").and_then(|v| v.as_i64()),
+        Some(3),
+        "New DV cardinality should be 3"
+    );
 
-            // Verify file metadata is preserved in add action
-            let add_size = add["size"].as_i64().expect("Add action should have size");
-            let add_partition_values = add["partitionValues"]
-                .as_object()
-                .expect("Add action should have partitionValues");
-            let add_tags = add.get("tags");
+    // Verify file metadata is preserved in add action
+    let add_size = add["size"].as_i64().expect("Add action should have size");
+    let add_partition_values = add["partitionValues"]
+        .as_object()
+        .expect("Add action should have partitionValues");
+    let add_tags = add.get("tags");
 
-            // Ensure metadata is consistent between remove and add actions
-            assert_eq!(
-                remove_size, add_size,
-                "File size should be preserved between remove and add"
-            );
-            assert_eq!(
-                remove_partition_values, add_partition_values,
-                "Partition values should be preserved between remove and add"
-            );
-            assert_eq!(
-                remove_tags, add_tags,
-                "Tags should be preserved between remove and add"
-            );
-            // Ensure metadata matches the original file metadata from version 1
-            assert_eq!(
-                remove_size, original_size,
-                "Remove action size should match original file size"
-            );
-            assert_eq!(
-                add_size, original_size,
-                "Add action size should match original file size"
-            );
-            assert_eq!(
-                remove_partition_values, original_partition_values,
-                "Remove action partition values should match original"
-            );
-            assert_eq!(
-                add_partition_values, original_partition_values,
-                "Add action partition values should match original"
-            );
-            assert_eq!(
-                remove_tags, original_tags,
-                "Remove action tags should match original"
-            );
-            assert_eq!(
-                add_tags, original_tags,
-                "Add action tags should match original"
-            );
-            if !helper.uses_relations() {
-                assert_eq!(remove.get("stats"), original_add.get("stats"));
-                assert_eq!(add.get("stats"), original_add.get("stats"));
-            }
-            let parse_stats = |action: &serde_json::Value| {
-                serde_json::from_str::<serde_json::Value>(action["stats"].as_str().unwrap())
-                    .map_err(KernelError::from)
-            };
-            let expected_stats = parse_stats(original_add)?;
-            assert_eq!(expected_stats[TIGHT_BOUNDS], false);
-            assert_eq!(parse_stats(remove)?, expected_stats);
-            assert_eq!(parse_stats(add)?, expected_stats);
-        }
-        _ => panic!("Transaction should be committed"),
+    // Ensure metadata is consistent between remove and add actions
+    assert_eq!(
+        remove_size, add_size,
+        "File size should be preserved between remove and add"
+    );
+    assert_eq!(
+        remove_partition_values, add_partition_values,
+        "Partition values should be preserved between remove and add"
+    );
+    assert_eq!(
+        remove_tags, add_tags,
+        "Tags should be preserved between remove and add"
+    );
+    // Ensure metadata matches the original file metadata from version 1
+    assert_eq!(
+        remove_size, original_size,
+        "Remove action size should match original file size"
+    );
+    assert_eq!(
+        add_size, original_size,
+        "Add action size should match original file size"
+    );
+    assert_eq!(
+        remove_partition_values, original_partition_values,
+        "Remove action partition values should match original"
+    );
+    assert_eq!(
+        add_partition_values, original_partition_values,
+        "Add action partition values should match original"
+    );
+    assert_eq!(
+        remove_tags, original_tags,
+        "Remove action tags should match original"
+    );
+    assert_eq!(
+        add_tags, original_tags,
+        "Add action tags should match original"
+    );
+    if !helper.uses_relations() {
+        assert_eq!(remove.get("stats"), original_add.get("stats"));
+        assert_eq!(add.get("stats"), original_add.get("stats"));
     }
+    let parse_stats = |action: &serde_json::Value| {
+        serde_json::from_str::<serde_json::Value>(action["stats"].as_str().unwrap())
+            .map_err(KernelError::from)
+    };
+    let expected_stats = parse_stats(original_add)?;
+    assert_eq!(expected_stats[TIGHT_BOUNDS], false);
+    assert_eq!(parse_stats(remove)?, expected_stats);
+    assert_eq!(parse_stats(add)?, expected_stats);
 
     Ok(())
 }
@@ -1664,10 +1644,8 @@ async fn check_corrupted_scan_files(
             (true, "partitionValues") => "partitionValues that do not match the table",
             _ => expected_error,
         };
-        assert_result_error_with_message(
-            helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state),
-            message,
-        );
+        let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state);
+        assert_result_error_with_message(result, message);
     }
     let latest = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     assert_eq!(latest.version(), original_version);
@@ -1843,95 +1821,90 @@ async fn test_update_deletion_vectors_multiple_files(
     // Commit the transaction
     let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
-    match result {
-        CommitResult::Committed(committed) => {
-            let commit_version = committed.commit_version();
+    let commit_version = result.unwrap_committed().commit_version();
 
-            // Read the commit log directly from object store
-            let final_commit_path = table_url
-                .join(&format!("_delta_log/{commit_version:020}.json"))
-                .map_err(KernelError::from)?;
-            let commit_content = store
-                .get(&Path::from_url_path(final_commit_path.path()).map_err(KernelError::from)?)
-                .await
-                .map_err(KernelError::from)?
-                .bytes()
-                .await
-                .map_err(KernelError::from)?;
+    // Read the commit log directly from object store
+    let final_commit_path = table_url
+        .join(&format!("_delta_log/{commit_version:020}.json"))
+        .map_err(KernelError::from)?;
+    let commit_content = store
+        .get(&Path::from_url_path(final_commit_path.path()).map_err(KernelError::from)?)
+        .await
+        .map_err(KernelError::from)?
+        .bytes()
+        .await
+        .map_err(KernelError::from)?;
 
-            let parsed_commits: Vec<_> = Deserializer::from_slice(&commit_content)
-                .into_iter::<serde_json::Value>()
-                .try_collect()
-                .map_err(KernelError::from)?;
+    let parsed_commits: Vec<_> = Deserializer::from_slice(&commit_content)
+        .into_iter::<serde_json::Value>()
+        .try_collect()
+        .map_err(KernelError::from)?;
 
-            // Extract all remove and add actions
-            let remove_actions: Vec<_> = parsed_commits
-                .iter()
-                .filter(|action| action.get("remove").is_some())
-                .collect();
+    // Extract all remove and add actions
+    let remove_actions: Vec<_> = parsed_commits
+        .iter()
+        .filter(|action| action.get("remove").is_some())
+        .collect();
 
-            let add_actions: Vec<_> = parsed_commits
-                .iter()
-                .filter(|action| action.get("add").is_some())
-                .collect();
+    let add_actions: Vec<_> = parsed_commits
+        .iter()
+        .filter(|action| action.get("add").is_some())
+        .collect();
 
-            // Should have 3 remove and 3 add actions
-            assert_eq!(
-                remove_actions.len(),
-                3,
-                "Expected 3 remove actions for 3 files"
-            );
-            assert_eq!(add_actions.len(), 3, "Expected 3 add actions for 3 files");
+    // Should have 3 remove and 3 add actions
+    assert_eq!(
+        remove_actions.len(),
+        3,
+        "Expected 3 remove actions for 3 files"
+    );
+    assert_eq!(add_actions.len(), 3, "Expected 3 add actions for 3 files");
 
-            // Verify each file has a DV in both remove and add
-            for (idx, file_path) in file_paths.iter().enumerate() {
-                // Find the remove action for this file
-                let remove_action = remove_actions
-                    .iter()
-                    .find(|action| action["remove"]["path"].as_str() == Some(file_path.as_str()))
-                    .unwrap_or_else(|| panic!("Should find remove action for {file_path}"));
+    // Verify each file has a DV in both remove and add
+    for (idx, file_path) in file_paths.iter().enumerate() {
+        // Find the remove action for this file
+        let remove_action = remove_actions
+            .iter()
+            .find(|action| action["remove"]["path"].as_str() == Some(file_path.as_str()))
+            .unwrap_or_else(|| panic!("Should find remove action for {file_path}"));
 
-                // Find the add action for this file
-                let add_action = add_actions
-                    .iter()
-                    .find(|action| action["add"]["path"].as_str() == Some(file_path.as_str()))
-                    .unwrap_or_else(|| panic!("Should find add action for {file_path}"));
+        // Find the add action for this file
+        let add_action = add_actions
+            .iter()
+            .find(|action| action["add"]["path"].as_str() == Some(file_path.as_str()))
+            .unwrap_or_else(|| panic!("Should find add action for {file_path}"));
 
-                // Verify remove action does NOT have a DV (since these were newly written files)
-                assert!(
-                    remove_action["remove"]["deletionVector"].is_null(),
-                    "Remove action for newly written file should not have a DV"
-                );
+        // Verify remove action does NOT have a DV (since these were newly written files)
+        assert!(
+            remove_action["remove"]["deletionVector"].is_null(),
+            "Remove action for newly written file should not have a DV"
+        );
 
-                // Verify add action has the NEW DV
-                let add_dv = add_action["add"]["deletionVector"]
-                    .as_object()
-                    .expect("Add action should have deletionVector");
+        // Verify add action has the NEW DV
+        let add_dv = add_action["add"]["deletionVector"]
+            .as_object()
+            .expect("Add action should have deletionVector");
 
-                let expected_path = format!("memory:///dv_file_{idx}.bin");
-                assert_eq!(
-                    add_dv.get("pathOrInlineDv").and_then(|v| v.as_str()),
-                    Some(expected_path.as_str()),
-                    "DV path should match for file {file_path}"
-                );
-                assert_eq!(
-                    add_dv.get("offset").and_then(|v| v.as_i64()),
-                    Some(idx as i64 * 10),
-                    "DV offset should match for file {file_path}"
-                );
-                assert_eq!(
-                    add_dv.get("sizeInBytes").and_then(|v| v.as_i64()),
-                    Some(40 + idx as i64),
-                    "DV size should match for file {file_path}"
-                );
-                assert_eq!(
-                    add_dv.get("cardinality").and_then(|v| v.as_i64()),
-                    Some(idx as i64 + 1),
-                    "DV cardinality should match for file {file_path}"
-                );
-            }
-        }
-        _ => panic!("Transaction should be committed"),
+        let expected_path = format!("memory:///dv_file_{idx}.bin");
+        assert_eq!(
+            add_dv.get("pathOrInlineDv").and_then(|v| v.as_str()),
+            Some(expected_path.as_str()),
+            "DV path should match for file {file_path}"
+        );
+        assert_eq!(
+            add_dv.get("offset").and_then(|v| v.as_i64()),
+            Some(idx as i64 * 10),
+            "DV offset should match for file {file_path}"
+        );
+        assert_eq!(
+            add_dv.get("sizeInBytes").and_then(|v| v.as_i64()),
+            Some(40 + idx as i64),
+            "DV size should match for file {file_path}"
+        );
+        assert_eq!(
+            add_dv.get("cardinality").and_then(|v| v.as_i64()),
+            Some(idx as i64 + 1),
+            "DV cardinality should match for file {file_path}"
+        );
     }
 
     Ok(())
@@ -2058,10 +2031,9 @@ async fn check_dv_selection(
         .map(|(path, dv)| Ok((path.clone(), dv.unique_id_for(&snapshot)?)))
         .collect::<KernelResult<_>>()?;
 
-    let scan_files = FilteredEngineData::try_new(
-        Box::new(ArrowEngineData::new(batch)),
-        selection_vector.to_vec(),
-    )?;
+    let data = Box::new(ArrowEngineData::new(batch));
+    let selected_rows = selection_vector.to_vec();
+    let scan_files = FilteredEngineData::try_new(data, selected_rows)?;
 
     let update_result =
         helper.update_deletion_vectors(&mut txn, dv_map, std::iter::once(Ok(scan_files)), &state);
@@ -2293,8 +2265,7 @@ fn with_missing_extended_metadata_fields(
         Arc::new(Expr::struct_patch(patch)?),
         schema.into(),
     )?;
-    let data = evaluator.evaluate(data.as_ref())?;
-    FilteredEngineData::try_new(data, selection_vector)
+    FilteredEngineData::try_new(evaluator.evaluate(data.as_ref())?, selection_vector)
 }
 
 #[apply(test_all_txn_modes)]
@@ -2334,8 +2305,7 @@ async fn test_remove_files_with_modified_selection_vector(
 
         let mut initial_file_count = 0;
         for metadata in scan.scan_metadata(engine.as_ref())? {
-            let metadata = metadata?;
-            initial_file_count += metadata
+            initial_file_count += metadata?
                 .scan_files
                 .selection_vector()
                 .iter()
@@ -2419,35 +2389,29 @@ async fn test_remove_files_with_modified_selection_vector(
         // Commit the transaction
         let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
-        match result {
-            CommitResult::Committed(committed) => {
-                assert_eq!(committed.commit_version(), 6);
+        assert_eq!(result.unwrap_committed().commit_version(), 6);
 
-                // Verify that exactly 2 files were removed (1 from each batch)
-                let new_snapshot = Snapshot::builder_for(table_url.clone())
-                    .at_version(6)
-                    .build(engine.as_ref())?;
+        // Verify that exactly 2 files were removed (1 from each batch)
+        let new_snapshot = Snapshot::builder_for(table_url.clone())
+            .at_version(6)
+            .build(engine.as_ref())?;
 
-                let new_scan = new_snapshot.scan_builder().build()?;
-                let mut new_file_count = 0;
-                for new_metadata in new_scan.scan_metadata(engine.as_ref())? {
-                    let metadata = new_metadata?;
-                    new_file_count += metadata
-                        .scan_files
-                        .selection_vector()
-                        .iter()
-                        .filter(|&x| *x)
-                        .count();
-                }
-
-                // Verify we removed exactly 2 files (1 + 1)
-                let total_removed = first_batch_removed + second_batch_removed;
-                assert_eq!(total_removed, 2);
-                assert_eq!(new_file_count, initial_file_count - total_removed);
-                assert!(new_file_count > 0, "At least one file should remain");
-            }
-            _ => panic!("Transaction did not succeed"),
+        let new_scan = new_snapshot.scan_builder().build()?;
+        let mut new_file_count = 0;
+        for new_metadata in new_scan.scan_metadata(engine.as_ref())? {
+            new_file_count += new_metadata?
+                .scan_files
+                .selection_vector()
+                .iter()
+                .filter(|&x| *x)
+                .count();
         }
+
+        // Verify we removed exactly 2 files (1 + 1)
+        let total_removed = first_batch_removed + second_batch_removed;
+        assert_eq!(total_removed, 2);
+        assert_eq!(new_file_count, initial_file_count - total_removed);
+        assert!(new_file_count > 0, "At least one file should remain");
     }
     Ok(())
 }
@@ -3068,20 +3032,17 @@ async fn commit_validates_remove_row_tracking_metadata(
     }
 
     // === When committing removals of the selected files ===
-    let corrupted = FilteredEngineData::try_new(
-        Box::new(ArrowEngineData::new(corrupted)),
-        selection_vector.to_vec(),
-    )?;
+    let data = Box::new(ArrowEngineData::new(corrupted));
+    let selected_rows = selection_vector.to_vec();
+    let corrupted = FilteredEngineData::try_new(data, selected_rows)?;
     let mut txn = begin_transaction(&helper, snapshot, engine.as_ref())?;
     txn.ack_row_tracking_preservation();
     helper.stage_file_removals(&mut txn, corrupted, &state)?;
 
     // === Expect a validation error or the exact surviving file metadata ===
     if let Some(expected_error) = expected_error {
-        assert_result_error_with_message(
-            helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state),
-            &format!("{expected_error} '{field}'"),
-        );
+        let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state);
+        assert_result_error_with_message(result, &format!("{expected_error} '{field}'"));
     } else {
         assert_row_tracking_files(
             helper
@@ -3131,10 +3092,9 @@ async fn commit_validates_dv_row_tracking_metadata(
     }
 
     // === When committing DV updates for the selected files ===
-    let corrupted = FilteredEngineData::try_new(
-        Box::new(ArrowEngineData::new(corrupted)),
-        selection_vector.to_vec(),
-    )?;
+    let data = Box::new(ArrowEngineData::new(corrupted));
+    let selected_rows = selection_vector.to_vec();
+    let corrupted = FilteredEngineData::try_new(data, selected_rows)?;
     let mut txn = begin_transaction(&helper, snapshot, engine.as_ref())?;
     txn.ack_row_tracking_preservation();
     helper.update_deletion_vectors(
@@ -3160,10 +3120,8 @@ async fn commit_validates_dv_row_tracking_metadata(
         expected_error.map(|message| format!("{message} '{field}'"))
     };
     if let Some(message) = expected_error {
-        assert_result_error_with_message(
-            helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state),
-            &message,
-        );
+        let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state);
+        assert_result_error_with_message(result, &message);
     } else {
         assert_row_tracking_files(
             helper
@@ -3301,13 +3259,12 @@ fn row_tracking_file_metadata(batch: &RecordBatch) -> HashMap<String, AddActionR
         .zip(base_row_ids.iter())
         .zip(versions.iter())
         .map(|((path, base_row_id), default_row_commit_version)| {
-            (
-                path.unwrap().to_owned(),
-                AddActionRowTracking {
-                    base_row_id,
-                    default_row_commit_version,
-                },
-            )
+            let file_path = path.unwrap().to_owned();
+            let tracking = AddActionRowTracking {
+                base_row_id,
+                default_row_commit_version,
+            };
+            (file_path, tracking)
         })
         .collect()
 }
