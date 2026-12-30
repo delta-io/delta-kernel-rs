@@ -1020,7 +1020,7 @@ async fn last_checkpoint_hint_omits_oversized_lists_independently(
         .get_last_checkpoint_hint(&engine)?
         .unwrap();
     assert_eq!(
-        last_checkpoint_hint.num_sidecars(),
+        last_checkpoint_hint.estimated_num_sidecars(),
         (num_non_file_actions <= 30 || num_sidecars <= 30).then_some(num_sidecars)
     );
     assert_eq!(last_checkpoint_hint.size, hint_json["size"]);
@@ -1160,7 +1160,7 @@ async fn last_checkpoint_hint_tracks_the_selected_sidecar_checkpoint(
     assert_eq!(counting_engine.storage.op_count(), 1);
     assert_eq!(last_checkpoint_hint.version(), num_add_commits);
     assert_eq!(last_checkpoint_hint.num_add_files(), Some(num_add_commits));
-    assert_eq!(last_checkpoint_hint.num_sidecars(), None);
+    assert_eq!(last_checkpoint_hint.estimated_num_sidecars(), None);
     assert_eq!(last_checkpoint_hint.num_remove_files(), None);
     assert_eq!(
         last_checkpoint_hint.oldest_sidecar_modification_time(),
@@ -1336,7 +1336,7 @@ async fn inline_checkpoint_hint_keeps_only_published_totals(
         .get_last_checkpoint_hint(&engine)?
         .unwrap();
     assert_eq!(last_checkpoint_hint.num_add_files(), Some(1));
-    assert_eq!(last_checkpoint_hint.num_sidecars(), None);
+    assert_eq!(last_checkpoint_hint.estimated_num_sidecars(), None);
     assert_eq!(last_checkpoint_hint.num_remove_files(), None);
     assert_eq!(last_checkpoint_hint.sidecar_size_in_bytes(), None);
     let reloaded_snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
