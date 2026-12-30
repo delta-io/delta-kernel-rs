@@ -1,4 +1,4 @@
-//! Contains unwinding panics at fallible C entry points.
+//! Contains unwinding panics at selected fallible Rust and C entry points.
 //!
 //! Caught panics use the existing Kernel error and tracing paths.
 
@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, Location, catch_unwind};
 use delta_kernel::KernelError;
 
 /// Converts an unwinding panic from `f` into an internal error.
-/// Panic diagnostics identify the FFI call site.
+/// Panic diagnostics identify the catch site.
 ///
 /// Keep all work that can panic inside `f`, including parsing and serialization. Consumed handles
 /// must become Rust owners before work that can panic, so unwinding drops them. Partially mutated
