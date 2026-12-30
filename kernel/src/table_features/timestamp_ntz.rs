@@ -11,7 +11,7 @@ use crate::{KernelError, KernelResult};
 /// TimestampWithoutTimezone feature in both reader and writer features.
 pub(crate) fn validate_timestamp_ntz_feature_support(tc: &TableConfiguration) -> KernelResult<()> {
     let protocol = tc.protocol();
-    if !protocol.has_table_feature(&TableFeature::TimestampWithoutTimezone) {
+    if !protocol.supports_feature(&TableFeature::TimestampWithoutTimezone) {
         require!(
             !schema_contains_timestamp_ntz(&tc.logical_schema()),
             KernelError::unsupported(

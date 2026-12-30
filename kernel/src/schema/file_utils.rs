@@ -55,8 +55,8 @@ pub(crate) fn validate_file_type_feature_support(tc: &TableConfiguration) -> Ker
     );
     // Both the reader and writer need to have either the FileType or the FileTypePreview features.
     let protocol = tc.protocol();
-    if !protocol.has_table_feature(&TableFeature::FileType)
-        && !protocol.has_table_feature(&TableFeature::FileTypePreview)
+    if !protocol.supports_feature(&TableFeature::FileType)
+        && !protocol.supports_feature(&TableFeature::FileTypePreview)
     {
         require!(
             !schema_contains_file_type(&tc.logical_schema()),

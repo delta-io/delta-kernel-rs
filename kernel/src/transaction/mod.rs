@@ -69,6 +69,7 @@ mod domain_metadata;
 mod exec_mode;
 mod imperative;
 mod operation;
+mod protocol_prep;
 #[cfg(test)]
 mod test_fixtures;
 #[cfg(any(test, all(feature = "test-utils", feature = "default-engine-base")))]
@@ -2895,7 +2896,7 @@ mod tests {
             snapshot
                 .table_configuration()
                 .protocol()
-                .has_table_feature(&TableFeature::MaterializePartitionColumns),
+                .supports_feature(&TableFeature::MaterializePartitionColumns),
             materialized
         );
 
