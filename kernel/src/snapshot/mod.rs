@@ -2169,7 +2169,7 @@ impl Snapshot {
         );
         // TODO(#3828): Report separate outcome and duration metrics for `_last_checkpoint`
         // publication.
-        let hint = writer.write_last_checkpoint(
+        let last_checkpoint_hint = writer.write_last_checkpoint(
             engine,
             &info.last_checkpoint_stats,
             info.v2_checkpoint,
@@ -2192,7 +2192,7 @@ impl Snapshot {
         };
         let new_log_segment = self
             .log_segment
-            .try_new_with_checkpoint(checkpoint_log_path, hint)?;
+            .try_new_with_checkpoint(checkpoint_log_path, last_checkpoint_hint)?;
         // Carry only an at-version CRC forward: the checkpoint drops the commits below it, so a
         // stale base could no longer be advanced over them.
         let mut new_snapshot = Snapshot::new_with_crc(

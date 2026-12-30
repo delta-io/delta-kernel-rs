@@ -883,7 +883,7 @@ impl LogSegment {
     pub(crate) fn try_new_with_checkpoint(
         &self,
         checkpoint: ParsedLogPath,
-        hint: Option<LastCheckpointHint>,
+        last_checkpoint_hint: Option<LastCheckpointHint>,
     ) -> KernelResult<Self> {
         require!(
             matches!(
@@ -921,9 +921,9 @@ impl LogSegment {
             .latest_crc_file
             .take_if(|crc| crc.version < checkpoint_version);
         // If finalization skipped publication, keep the newer hint on the cloned segment.
-        if let Some(hint) = hint {
+        if let Some(last_checkpoint_hint) = last_checkpoint_hint {
             new_log_segment.last_checkpoint_metadata =
-                Some(hint.for_snapshot(&new_log_segment.listed.checkpoint_parts));
+                Some(last_checkpoint_hint.for_snapshot(&new_log_segment.listed.checkpoint_parts));
         }
         Ok(new_log_segment)
     }
