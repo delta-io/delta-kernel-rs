@@ -4397,6 +4397,7 @@ mod tests {
 
     #[test]
     fn scheduling_does_not_compare_v1_totals_with_root_size() {
+        // GIVEN: A V1 hint reports total bytes without a separate root size.
         let table = TestTableBuilder::new()
             .with_log_state(LogState::with_latest_version(1).with_checkpoint_at([1]))
             .build()
@@ -4405,9 +4406,11 @@ mod tests {
         let snapshot = Snapshot::builder_for(table.table_root())
             .build(&engine)
             .unwrap();
+        // WHEN: The listed root size changes.
         let conflicting = snapshot_with_extra_files(&snapshot, |files, _| {
             files.checkpoint_parts[0].location.size += 1;
         });
+        // THEN: Scheduling accepts the V1 hint despite the changed listing.
         let last_checkpoint_hint = conflicting
             .reader()
             .get_last_checkpoint_hint(&engine)
@@ -4419,12 +4422,15 @@ mod tests {
 
     #[test]
     fn scheduling_rejects_conflicting_uuid_root_size() {
+        // GIVEN: A UUID hint includes a root size.
         let (engine, snapshot, _table_dir) =
             crate::unit_test_utils::load_test_table("v2-parquet-sidecars-struct-stats-only")
                 .unwrap();
+        // WHEN: The listed root size changes.
         let conflicting = snapshot_with_extra_files(&snapshot, |files, _| {
             files.checkpoint_parts[0].location.size += 1;
         });
+        // THEN: Replay accepts the UUID identity, while scheduling rejects the size mismatch.
         assert!(conflicting.log_segment().checkpoint_hint().is_some());
         assert!(
             conflicting

@@ -1412,6 +1412,9 @@ mod tests {
         assert!(!last_checkpoint_hint.applies_to(&parts));
         // THEN: Only scheduling can use the hint, and only with matching file metadata.
         assert_eq!(last_checkpoint_hint.matches_for_scheduling(&parts), matches);
+        let mut wrong_path = last_checkpoint_hint.clone();
+        wrong_path.v2_checkpoint.as_mut().unwrap().path = "other.checkpoint.parquet".into();
+        assert!(!wrong_path.matches_for_scheduling(&parts));
         last_checkpoint_hint.version += 1;
         assert!(!last_checkpoint_hint.matches_for_scheduling(&parts));
         last_checkpoint_hint.version -= 1;
@@ -1441,6 +1444,8 @@ mod tests {
         };
         assert!(v2.applies_to(&[part(selected)]));
         assert!(!v2.applies_to(&[part(other)]), "wrong v2 path");
+        assert!(v2.matches_for_scheduling(&[part(selected)]));
+        assert!(!v2.matches_for_scheduling(&[part(other)]));
         let v2_wrong_version = LastCheckpointHint {
             version: 2,
             ..v2.clone()
@@ -1453,6 +1458,10 @@ mod tests {
         // V1 multi-part: the part count comes from the selected part's file name.
         let mp1 = "00000000000000000001.checkpoint.0000000001.0000000002.parquet";
         let mp2 = "00000000000000000001.checkpoint.0000000002.0000000002.parquet";
+        assert!(!v2.matches_for_scheduling(&[part(mp1), part(mp2)]));
+        let mut multi_part_hint = v2.clone();
+        multi_part_hint.v2_checkpoint.as_mut().unwrap().path = mp1.into();
+        assert!(!multi_part_hint.matches_for_scheduling(&[part(mp1)]));
         let v1_multi = LastCheckpointHint {
             version: 1,
             parts: Some(2),

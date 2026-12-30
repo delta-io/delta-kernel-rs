@@ -130,7 +130,9 @@ impl<'a> SnapshotReader<'a> {
         self
     }
 
-    /// Reads `_last_checkpoint` once when the snapshot has a selected checkpoint.
+    /// Reads `_last_checkpoint` once per call when the snapshot has a selected checkpoint.
+    /// The stored hint can include `v2Checkpoint` for a classic filename even when the
+    /// derived hint from `get_checkpoint_info` omits it.
     ///
     /// Returns `None` for a missing, invalid, or mismatched hint, including when another
     /// writer has advanced it. Storage and cancellation errors propagate. The statistics
