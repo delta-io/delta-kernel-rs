@@ -1013,11 +1013,6 @@ async fn last_checkpoint_hint_omits_oversized_lists_independently(
         segment.checkpoint_hint_sidecars().is_some(),
         num_sidecars <= 30
     );
-    assert_eq!(
-        last_checkpoint_hint.num_sidecars(),
-        (num_non_file_actions <= 30 || num_sidecars <= 30).then_some(num_sidecars)
-    );
-    assert_eq!(last_checkpoint_hint.size, hint_json["size"]);
     Ok(())
 }
 

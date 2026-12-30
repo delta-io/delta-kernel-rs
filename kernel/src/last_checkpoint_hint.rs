@@ -21,7 +21,7 @@ use crate::actions::{
 use crate::engine_data::RowVisitor;
 use crate::metrics::events::LAST_CHECKPOINT_READ_SPAN;
 use crate::metrics::{LastCheckpointReadOutcome, SnapshotLoadMetricContext};
-use crate::path::{CheckpointInstance, LogPathFileType, ParsedLogPath};
+use crate::path::{CheckpointInstance, ParsedLogPath};
 use crate::schema::SchemaRef;
 use crate::{EngineData, FileMeta, KernelError, KernelResult, StorageHandler, Version};
 
@@ -37,13 +37,7 @@ const LAST_CHECKPOINT_FILE_NAME: &str = "_last_checkpoint";
 const LAST_CHECKPOINT_SIDECARS_THRESHOLD: usize = 30;
 const LAST_CHECKPOINT_NON_FILE_ACTIONS_THRESHOLD: usize = 30;
 
-/// Best-effort checkpoint metadata from `_last_checkpoint`.
-///
-/// Use [`Snapshot::last_checkpoint_hint`](crate::Snapshot::last_checkpoint_hint) to estimate
-/// checkpoint work without reading the checkpoint. Statistics exclude subsequent commits.
-/// A snapshot keeps classic sidecar statistics in memory after dropping the action lists.
-/// Serializing the retained hint or rebuilding it from its portable fields loses those
-/// cached statistics. Load the original hint from storage to recover them.
+/// Portable checkpoint metadata matching the fields of `_last_checkpoint`.
 // Note: Schema can not be derived because the checkpoint schema is only known at runtime.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(Default))]
@@ -175,7 +169,8 @@ pub(crate) struct AmtCheckpoint {
 /// Stores the root identity, optional sidecar references and non-file actions. Replay
 /// interprets this object as a UUID identity. For a classic filename it ignores the
 /// entire hint, including the top-level totals, and reads the current checkpoint.
-#[derive(Debug, Clone, Deserialize, Serialize, Eq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(Default))]
 #[serde(rename_all = "camelCase")]
 #[internal_api]
 pub(crate) struct LastCheckpointV2 {
@@ -201,31 +196,6 @@ pub(crate) struct LastCheckpointV2 {
     /// [`LastCheckpointHint::drop_oversized_fields`] when the count exceeds the threshold.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) non_file_actions: Option<Vec<HintAction>>,
-
-    // A classic root's actions cannot be used for replay. Keep their statistics when
-    // dropping the lists from memory, without adding any fields to the Delta format.
-    #[serde(skip)]
-    pub(crate) num_sidecars: Option<usize>,
-    #[serde(skip)]
-    pub(crate) num_remove_files: Option<u64>,
-    #[serde(skip)]
-    pub(crate) num_sidecar_actions: Option<u64>,
-    #[serde(skip)]
-    pub(crate) sidecar_size_in_bytes: Option<u64>,
-    #[serde(skip)]
-    pub(crate) oldest_sidecar_modification_time: Option<i64>,
-}
-
-// Snapshot equality compares portable checkpoint data. Rebuilding a hint from its serialized
-// fields can lose cached estimates without changing the checkpoint it describes.
-impl PartialEq for LastCheckpointV2 {
-    fn eq(&self, other: &Self) -> bool {
-        self.path == other.path
-            && self.size_in_bytes == other.size_in_bytes
-            && self.modification_time == other.modification_time
-            && self.sidecar_files == other.sidecar_files
-            && self.non_file_actions == other.non_file_actions
-    }
 }
 
 /// One element of [`LastCheckpointV2`]'s `non_file_actions`. A log action is exactly one action
@@ -254,6 +224,7 @@ impl LastCheckpointHint {
 
     /// Returns the top-level Add count, falling back to the checkpointMetadata tag.
     #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn num_add_files(&self) -> Option<u64> {
         match self.num_of_add_files {
             Some(num_add_files) => num_add_files.try_into().ok(),
@@ -264,11 +235,8 @@ impl LastCheckpointHint {
     /// Derives the Remove count from `sidecarNumActions` minus the tagged `numOfAddFiles`.
     /// Returns `None` without evidence of sidecars, or if counts are missing or inconsistent.
     #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn num_remove_files(&self) -> Option<u64> {
-        let v2_checkpoint = self.v2_checkpoint.as_ref()?;
-        if v2_checkpoint.non_file_actions.is_none() {
-            return v2_checkpoint.num_remove_files;
-        }
         let tagged_num_add_files = self.tag(CHECKPOINT_NUM_ADD_FILES_TAG)?;
         if self.num_add_files() != Some(tagged_num_add_files) || self.num_sidecars()? == 0 {
             return None;
@@ -283,14 +251,13 @@ impl LastCheckpointHint {
     /// per sidecar reference and the embedded non-file list is complete. A partial list can
     /// overestimate the count. Writers may omit either list and Kernel drops lists over 30.
     #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn num_sidecars(&self) -> Option<usize> {
         let v2_checkpoint = self.v2_checkpoint.as_ref()?;
         if let Some(sidecar_files) = &v2_checkpoint.sidecar_files {
             return Some(sidecar_files.len());
         }
-        let Some(non_file_actions) = &v2_checkpoint.non_file_actions else {
-            return v2_checkpoint.num_sidecars;
-        };
+        let non_file_actions = v2_checkpoint.non_file_actions.as_ref()?;
         let num_file_actions = self.tag(SIDECAR_NUM_ACTIONS_TAG)?;
         let num_root_rows = u64::try_from(self.size)
             .ok()?
@@ -304,6 +271,7 @@ impl LastCheckpointHint {
 
     /// Returns the number of bytes in the sidecars alone.
     #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn sidecar_size_in_bytes(&self) -> Option<u64> {
         let v2_checkpoint = self.v2_checkpoint.as_ref()?;
         if let Some(sidecar_files) = &v2_checkpoint.sidecar_files {
@@ -311,23 +279,20 @@ impl LastCheckpointHint {
                 total_bytes.checked_add(sidecar.size_in_bytes.try_into().ok()?)
             });
         }
-        v2_checkpoint
-            .sidecar_size_in_bytes
-            .or_else(|| self.tag(SIDECAR_SIZE_IN_BYTES_TAG))
+        self.tag(SIDECAR_SIZE_IN_BYTES_TAG)
     }
 
     /// Returns the oldest sidecar modification time in milliseconds since the Unix epoch.
     #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn oldest_sidecar_modification_time(&self) -> Option<i64> {
         let v2_checkpoint = self.v2_checkpoint.as_ref()?;
-        v2_checkpoint.oldest_sidecar_modification_time.or_else(|| {
-            v2_checkpoint
-                .sidecar_files
-                .as_ref()?
-                .iter()
-                .map(|sidecar| sidecar.modification_time)
-                .min()
-        })
+        v2_checkpoint
+            .sidecar_files
+            .as_ref()?
+            .iter()
+            .map(|sidecar| sidecar.modification_time)
+            .min()
     }
 
     /// Returns the average number of Add and Remove actions per sidecar.
@@ -335,11 +300,7 @@ impl LastCheckpointHint {
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn average_file_actions_per_sidecar(&self) -> Option<f64> {
         let num_sidecars = self.num_sidecars().filter(|count| *count > 0)?;
-        let num_actions = self
-            .v2_checkpoint
-            .as_ref()?
-            .num_sidecar_actions
-            .or_else(|| self.tag(SIDECAR_NUM_ACTIONS_TAG))?;
+        let num_actions = self.tag(SIDECAR_NUM_ACTIONS_TAG)?;
         Some(num_actions as f64 / num_sidecars as f64)
     }
 
@@ -449,36 +410,6 @@ impl LastCheckpointHint {
         self.amt_checkpoint
             .as_ref()
             .map(|amt| amt.manifest_commit_version)
-    }
-
-    /// A classic root can be replaced at the same path. Replay cannot trust its embedded
-    /// actions, so keep only their scheduling statistics on the snapshot. If the top-level
-    /// Add count was absent, copy it from the matching tag before dropping the lists.
-    pub(crate) fn drop_classic_action_lists(mut self, checkpoint_parts: &[ParsedLogPath]) -> Self {
-        if let [checkpoint_root] = checkpoint_parts
-            && checkpoint_root.file_type == LogPathFileType::ClassicCheckpoint
-            && let Some(v2_checkpoint) = &self.v2_checkpoint
-            && v2_checkpoint.path == checkpoint_root.filename
-            && (v2_checkpoint.sidecar_files.is_some() || v2_checkpoint.non_file_actions.is_some())
-        {
-            if self.num_of_add_files.is_none() {
-                self.num_of_add_files =
-                    self.num_add_files().and_then(|count| count.try_into().ok());
-            }
-            self.v2_checkpoint = Some(LastCheckpointV2 {
-                sidecar_files: None,
-                non_file_actions: None,
-                num_sidecars: self.num_sidecars(),
-                num_remove_files: self.num_remove_files(),
-                num_sidecar_actions: self.tag(SIDECAR_NUM_ACTIONS_TAG),
-                sidecar_size_in_bytes: self.sidecar_size_in_bytes(),
-                oldest_sidecar_modification_time: self.oldest_sidecar_modification_time(),
-                path: v2_checkpoint.path.clone(),
-                size_in_bytes: v2_checkpoint.size_in_bytes,
-                modification_time: v2_checkpoint.modification_time,
-            });
-        }
-        self
     }
 
     /// Whether this hint describes the checkpoint a log segment selected, given that segment's
@@ -808,7 +739,6 @@ impl LastCheckpointV2 {
             modification_time,
             sidecar_files,
             non_file_actions,
-            ..Default::default()
         }
     }
 }
@@ -1692,6 +1622,8 @@ mod tests {
         config: &[("delta.checkpointPolicy", "v2")],
     })]
     fn v2_last_checkpoint_hint_contents(#[case] expected: ExpectedHint) -> Result<()> {
+        use crate::unit_test_utils::load_test_table;
+
         let ExpectedHint {
             table,
             version: expected_version,
@@ -1927,7 +1859,7 @@ mod tests {
     #[case("v2-json-sidecars-struct-stats-only")]
     fn reads_v2_sidecar_statistics_from_last_checkpoint_hint(#[case] table_name: &str) {
         let (_, snapshot, _table_dir) = load_test_table(table_name).unwrap();
-        let last_checkpoint_hint = snapshot.last_checkpoint_hint().unwrap();
+        let last_checkpoint_hint = snapshot.log_segment().checkpoint_hint().unwrap();
         let v2_checkpoint = last_checkpoint_hint.v2_checkpoint.as_ref().unwrap();
         let sidecar = &v2_checkpoint.sidecar_files.as_ref().unwrap()[0];
         assert_eq!(last_checkpoint_hint.version(), 5);
@@ -1952,7 +1884,7 @@ mod tests {
     // Three non-file actions, five Adds, 35 Removes and 31 omitted sidecar references.
     fn classic_sidecar_hint() -> LastCheckpointHint {
         let (_, snapshot, _table_dir) = load_test_table(PARQUET_SIDECAR_TABLE).unwrap();
-        let mut last_checkpoint_hint = snapshot.last_checkpoint_hint().unwrap().clone();
+        let mut last_checkpoint_hint = snapshot.log_segment().checkpoint_hint().unwrap().clone();
         last_checkpoint_hint.size = 40 + 31 + 3;
         let v2_checkpoint = last_checkpoint_hint.v2_checkpoint.as_mut().unwrap();
         v2_checkpoint.path = "00000000000000000005.checkpoint.parquet".into();
@@ -2051,7 +1983,7 @@ mod tests {
     }
 
     #[rstest]
-    fn explicit_sidecar_statistics_survive_list_removal(
+    fn explicit_sidecar_statistics_take_precedence_over_tags(
         #[values(false, true)] include_non_file_actions: bool,
         #[values(false, true)] invalid_size: bool,
     ) {
@@ -2077,40 +2009,29 @@ mod tests {
                 .collect(),
         );
 
-        // WHEN: Snapshot creation drops the lists and a later refresh sees the same root.
-        let parts = [create_log_path(
-            "memory:///_delta_log/00000000000000000005.checkpoint.parquet",
-        )];
-        let retained = last_checkpoint_hint
-            .clone()
-            .drop_classic_action_lists(&parts);
-        let refreshed = retained.clone().drop_classic_action_lists(&parts);
-
-        // THEN: The paths are gone but the count, sum and oldest timestamp remain available.
-        assert_ne!(last_checkpoint_hint, retained);
-        let v2_checkpoint = retained.v2_checkpoint.as_ref().unwrap();
-        assert!(v2_checkpoint.non_file_actions.is_none() && v2_checkpoint.sidecar_files.is_none());
-        for snapshot_hint in [last_checkpoint_hint, retained, refreshed] {
-            assert_eq!(snapshot_hint.num_sidecars(), Some(3));
-            assert_eq!(snapshot_hint.num_add_files(), Some(5));
-            assert_eq!(
-                snapshot_hint.num_remove_files(),
-                include_non_file_actions.then_some(35)
-            );
-            assert_eq!(
-                snapshot_hint.average_file_actions_per_sidecar(),
-                include_non_file_actions.then_some(40.0 / 3.0)
-            );
-            assert_eq!(
-                snapshot_hint.sidecar_size_in_bytes(),
-                (!invalid_size).then_some(6)
-            );
-            assert_eq!(snapshot_hint.oldest_sidecar_modification_time(), Some(10));
-        }
+        // THEN: Explicit references determine the count, sum, and oldest timestamp.
+        assert_eq!(last_checkpoint_hint.num_sidecars(), Some(3));
+        assert_eq!(last_checkpoint_hint.num_add_files(), Some(5));
+        assert_eq!(
+            last_checkpoint_hint.num_remove_files(),
+            include_non_file_actions.then_some(35)
+        );
+        assert_eq!(
+            last_checkpoint_hint.average_file_actions_per_sidecar(),
+            include_non_file_actions.then_some(40.0 / 3.0)
+        );
+        assert_eq!(
+            last_checkpoint_hint.sidecar_size_in_bytes(),
+            (!invalid_size).then_some(6)
+        );
+        assert_eq!(
+            last_checkpoint_hint.oldest_sidecar_modification_time(),
+            Some(10)
+        );
     }
 
     #[rstest]
-    fn classic_statistics_survive_list_removal(#[values(false, true)] has_add_tag: bool) {
+    fn classic_statistics_without_top_level_add_count(#[values(false, true)] has_add_tag: bool) {
         // GIVEN: A classic root with complete action totals and no top-level Add count.
         let mut last_checkpoint_hint = classic_sidecar_hint();
         last_checkpoint_hint.num_of_add_files = None;
@@ -2127,13 +2048,12 @@ mod tests {
             Some(40.0 / 31.0)
         );
 
-        // WHEN: A snapshot drops the lists and a connector serializes the retained hint.
-        let retained = last_checkpoint_hint.drop_classic_action_lists(std::slice::from_ref(&root));
-        let exported: LastCheckpointHint =
-            serde_json::from_slice(&retained.to_json_bytes()).unwrap();
+        // WHEN: A connector deserializes the hint.
+        let retained: LastCheckpointHint =
+            serde_json::from_slice(&last_checkpoint_hint.to_json_bytes()).unwrap();
 
-        // THEN: Only the retained hint has the cached estimates. Portable fields compare equal.
-        assert!(retained.applies_to(&[root]));
+        // THEN: Tagged statistics survive the round trip.
+        assert!(!retained.applies_to(&[root]));
         assert_eq!(retained.num_sidecars(), Some(31));
         assert_eq!(retained.num_add_files(), has_add_tag.then_some(5));
         assert_eq!(retained.num_remove_files(), has_add_tag.then_some(35));
@@ -2143,8 +2063,6 @@ mod tests {
         );
         assert_eq!(retained.sidecar_size_in_bytes(), Some(12588));
         assert_eq!(retained.oldest_sidecar_modification_time(), None);
-        assert_eq!(exported, retained);
-        assert_eq!(exported.num_sidecars(), None);
-        assert_eq!(exported.num_add_files(), retained.num_add_files());
+        assert_eq!(retained, last_checkpoint_hint);
     }
 }
