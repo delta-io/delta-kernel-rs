@@ -136,7 +136,9 @@ message WriteMultiFileParquetNode {
   FileNamer file_namer = 7;
   // Named aggregates evaluated separately for each output file.
   repeated StatsAgg stats_agg = 8;
-  // File descriptors followed by configured statistics, resolved by the plan builder.
+  // FILE_META_SCHEMA followed by configured statistics. `location` is the validated FileNamer path
+  // relative to base_url. Pass it unchanged to resolve_file_uri(base_url, location) without
+  // percent-encoding it again.
   delta.kernel.schema.StructType output_schema = 9;
 }
 

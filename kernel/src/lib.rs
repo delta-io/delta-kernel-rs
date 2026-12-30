@@ -255,6 +255,7 @@ pub type FileDataReadResultIterator = Box<dyn KernelResultIterator<Box<dyn Engin
 /// Struct and scalar conversions validate the URL and reject negative file sizes.
 /// Their schema has non-null `location` (string), `size` (long), and `lastModified` (long) fields.
 /// File-write results use `last_modified`; rename it to `lastModified` before typed decoding.
+/// For multi-file writes, also resolve `location` against `base_url` before decoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileMeta {
     /// The fully qualified path to the object

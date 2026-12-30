@@ -13,7 +13,6 @@ use url::Url;
 
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::expressions::{ColumnName, ExpressionRef, PredicateRef, Scalar, StructData};
-use crate::file_uri::resolve_file_uri;
 use crate::plans::FileNamer;
 use crate::schema::{
     DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
@@ -21,7 +20,6 @@ use crate::schema::{
 };
 use crate::table_properties::ParquetCompressionCodec;
 pub use crate::table_properties::ParquetDataPageFormat;
-use crate::uri_reference::scheme_len;
 use crate::utils::CollectInto;
 use crate::{FileMeta, KernelError, KernelResult};
 
@@ -66,8 +64,9 @@ pub enum Operator {
     WriteMultiFileParquet(WriteMultiFileParquet),
 }
 
-/// File metadata returned by write nodes: the fully qualified `location`, `size` in bytes,
-/// and `last_modified` in milliseconds since the Unix epoch.
+/// File metadata returned by write nodes, with `size` in bytes and `last_modified` in milliseconds
+/// since the Unix epoch. `location` is an absolute URL for single-file writes and a path relative
+/// to [`WriteMultiFileParquet::base_url`] for multi-file writes.
 pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "location": STRING,
     not_null "size": LONG,
@@ -300,6 +299,8 @@ impl StatsAgg {
 ///
 /// # Implementation Contract
 ///
+/// - Call [`FileNamer::next_path`] once per file and emit the path unchanged as `location`. Resolve
+///   it under `base_url` with [`crate::resolve_file_uri`] without re-encoding it.
 /// - Each input batch must match `write_schema`, with the same input-matching rules as
 ///   [`WriteParquet`]. A mismatch fails the write. Files completed before that batch may remain.
 /// - Each file contains at least one row and is created atomically without overwriting an existing
@@ -336,8 +337,8 @@ impl StatsAgg {
 /// Output relation (FILE_META_SCHEMA followed by named statistics):
 /// location                  | size      | last_modified | count | min_id
 /// --------------------------+-----------+---------------+-------+-------
-/// s3://out/<uuid-1>.parquet | <bytes-1> | <time-1>      | 2     | 1
-/// s3://out/<uuid-2>.parquet | <bytes-2> | <time-2>      | 2     | 3
+/// <uuid-1>.parquet          | <bytes-1> | <time-1>      | 2     | 1
+/// <uuid-2>.parquet          | <bytes-2> | <time-2>      | 2     | 3
 /// ```
 #[derive(Debug, Clone)]
 pub struct WriteMultiFileParquet {
@@ -388,26 +389,6 @@ impl WriteMultiFileParquet {
             compression_codec: None,
             data_page_format: None,
         })
-    }
-
-    /// Generates a fresh validated output file URL beneath [`Self::base_url`].
-    ///
-    /// The generated name must be a nonempty relative path without a scheme, query, or fragment,
-    /// resolving beneath `base_url`.
-    pub fn generate_file_url(&self) -> KernelResult<Url> {
-        let file_name = self.file_namer.next_path()?;
-        let invalid = |cause: &str| {
-            KernelError::unsupported_file_uri(format!(
-                "WriteMultiFileParquet requires a nonempty relative file path beneath its base \
-                 URL {}, without a query or fragment; generated name {file_name} is invalid: \
-                 {cause}",
-                self.base_url
-            ))
-        };
-        if scheme_len(&file_name).is_some() || file_name.contains(['?', '#']) {
-            return Err(invalid("name must not have a scheme, query, or fragment"));
-        }
-        resolve_file_uri(&self.base_url, &file_name).map_err(|err| invalid(&err.to_string()))
     }
 
     /// Sets the soft row-count target for each file.
