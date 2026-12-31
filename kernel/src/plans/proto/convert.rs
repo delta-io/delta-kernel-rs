@@ -1445,6 +1445,7 @@ mod tests {
     #[cfg(feature = "geo-type-in-dev")]
     use crate::schema::{EdgeInterpolationAlgorithm, GeographyType, GeometryType};
     use crate::table_properties::ParquetCompressionCodec;
+    use crate::unit_test_utils::assert_result_error_with_message;
     use crate::{FileMeta, FileSlice, KernelError, KernelResult};
 
     // === Test helpers ===
@@ -3733,17 +3734,11 @@ mod tests {
     ))]
     #[case::unknown_primitive(simple_primitive_data_type(9999))]
     #[case::legacy_interval_year_month_tag(simple_primitive_data_type(14))]
-    #[case::legacy_interval_day_time_tag(simple_primitive_data_type(15))]
     #[case::interval_year_month_unspecified(interval_year_month_data_type(
         proto_schema::IntervalYearToMonthKind::Unspecified as i32
     ))]
     #[case::interval_year_month_negative_kind(interval_year_month_data_type(-1))]
     #[case::interval_year_month_unknown_kind(interval_year_month_data_type(999))]
-    #[case::interval_day_time_unspecified(interval_day_time_data_type(
-        proto_schema::IntervalDayToSecondKind::Unspecified as i32
-    ))]
-    #[case::interval_day_time_negative_kind(interval_day_time_data_type(-1))]
-    #[case::interval_day_time_unknown_kind(interval_day_time_data_type(999))]
     #[case::decimal_zero_precision(decimal_data_type(0, 0))]
     #[case::decimal_precision_too_large(decimal_data_type(39, 0))]
     #[case::decimal_scale_exceeds_precision(decimal_data_type(5, 6))]
@@ -3770,6 +3765,30 @@ mod tests {
     })]
     fn data_type_decode_rejects_invalid(#[case] proto: proto_schema::DataType) {
         assert!(DataType::try_from(proto).is_err());
+    }
+
+    #[rstest]
+    #[case::legacy_tag(
+        simple_primitive_data_type(15),
+        "unknown SimplePrimitiveType value: 15"
+    )]
+    #[case::unspecified_kind(
+        interval_day_time_data_type(proto_schema::IntervalDayToSecondKind::Unspecified as i32),
+        "IntervalDayToSecondKind is unspecified"
+    )]
+    #[case::negative_kind(
+        interval_day_time_data_type(-1),
+        "unknown IntervalDayToSecondKind value: -1"
+    )]
+    #[case::unknown_kind(
+        interval_day_time_data_type(999),
+        "unknown IntervalDayToSecondKind value: 999"
+    )]
+    fn interval_day_time_decode_reports_invalid_encoding(
+        #[case] proto: proto_schema::DataType,
+        #[case] expected_message: &str,
+    ) {
+        assert_result_error_with_message(DataType::try_from(proto), expected_message);
     }
 
     #[test]

@@ -503,8 +503,8 @@ fn visit_expression_literal_decimal_impl(
 
 /// Visit a typed null literal expression.
 ///
-/// The `nullable_type` identifies the null's data type and carries decimal parameters and the
-/// year-month interval qualifier when needed.
+/// The `nullable_type` identifies the null's data type and carries decimal parameters and interval
+/// qualifiers when needed.
 ///
 /// Returns an error for [`FfiTypeDescriptor::NonPrimitive`] or invalid type parameters.
 /// # Safety

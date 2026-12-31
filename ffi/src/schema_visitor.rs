@@ -1979,7 +1979,7 @@ mod tests {
             ok_or_panic(visit_field_interval_day_time(
                 &mut state,
                 KernelStringSlice::new_unsafe("period"),
-                true,
+                true, /* nullable */
                 null(),
                 ffi_qualifier,
                 &TEST_ERROR_ALLOCATORS,
