@@ -68,12 +68,6 @@ impl FileRowSelection {
         }))
     }
 
-    /// Excludes the given physical row positions, retaining compressed deletion-vector storage.
-    /// Rows after the last exclusion remain eligible.
-    pub fn from_exclusions(exclusions: RoaringTreemap) -> Self {
-        Self(Selection::Exclusions(Arc::new(exclusions)))
-    }
-
     /// Validates this selection against the file's row count without expanding it.
     /// Returns [`KernelError::InvalidSelectionVector`] for ranges or exclusions beyond `row_count`
     /// or a mask with a different row count.
@@ -150,6 +144,10 @@ impl FileRowSelection {
             _ => None,
         }
     }
+
+    pub(crate) fn from_exclusions(exclusions: RoaringTreemap) -> Self {
+        Self(Selection::Exclusions(Arc::new(exclusions)))
+    }
 }
 
 /// Configures an exact read through [`crate::ParquetHandler::read_parquet_file_with_options`].
@@ -166,6 +164,21 @@ impl FileRowSelection {
 /// With Arrow 59, built-in engines return [`KernelError::Unsupported`] before emitting batches
 /// if a file has more than 32,768 row groups and the output or predicate needs row indexes.
 /// Arrow 60 does not have this limit.
+///
+/// # Splitting filtered rows across workers
+///
+/// Offsets and limits apply to one file. A connector can divide the matches across workers
+/// by counting live rows that pass the filter in each file, keeping the snapshot, file order
+/// and predicate fixed. It only needs the counts to plan the split.
+///
+/// For example, files A and B have 70 and 50 matches. Three workers each get 40 matches.
+/// The middle worker owns `40..80` in the combined result. It reads A with offset 40 and
+/// limit 30, then B with offset 0 and limit 10. For each read it supplies the file's
+/// [deletion vector](crate::scan::state::DvInfo::get_file_row_selection) if present and
+/// the same filter used for counting. Deleted rows and rejected rows consume neither bound.
+///
+/// If the connector already knows the physical positions, use [`FileRowSelection`] directly.
+/// An empty result cannot tell the caller how many matches an offset skipped.
 #[derive(Default, Clone)]
 pub struct ParquetReadOptions {
     output_schema: Option<SchemaRef>,

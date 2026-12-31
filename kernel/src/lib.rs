@@ -1174,10 +1174,15 @@ pub trait ParquetHandler: AsAny {
     /// Preserve file order and original row indexes. Reject unsupported options and invalid row
     /// bounds before emitting any batches. Predicate evaluation can still fail during iteration.
     ///
-    /// The default implementation forwards plain reads and cancellation to
-    /// [`Self::read_parquet_files_with_cancellation`]. It returns [`KernelError::Unsupported`]
-    /// for other options, including an explicit output schema. See [`ParquetReadOptions`] for
-    /// built-in engine limitations.
+    /// Support for exact reads is optional. The default implementation forwards plain reads
+    /// and cancellation to [`Self::read_parquet_files_with_cancellation`]. It returns
+    /// [`KernelError::Unsupported`] for other options, including an explicit output schema.
+    ///
+    /// If a handler reports [`KernelError::Unsupported`] before producing any batches, a
+    /// connector can retry a plain read with the full read schema and no pruning hint to
+    /// preserve physical row positions. The connector must then apply the selection, filter,
+    /// offset, limit and output projection itself. Retrying after consuming batches can
+    /// duplicate rows. See [`ParquetReadOptions`] for built-in engine limitations.
     fn read_parquet_file_with_options(
         &self,
         file: &FileMeta,
