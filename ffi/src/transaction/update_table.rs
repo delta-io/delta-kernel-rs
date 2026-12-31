@@ -8,10 +8,8 @@ use super::*;
 use crate::delta_types::{FfiStringArray, FfiStringMap};
 use crate::panic::catch_panic;
 
-/// A handle for an update-table transaction (`Transaction<UpdateTable>`).
-///
-/// Returned by an update-table builder's build function. Supports all transaction
-/// operations including existing-table-only operations like blind append and file removal.
+/// An imperative transaction returned by [`update_table_txn_builder_build`] or
+/// [`update_table_txn_builder_build_with_committer`]. Use only with imperative update APIs.
 #[handle_descriptor(target=FfiTransaction, mutable=true, sized=true)]
 pub struct ExclusiveUpdateTableTransaction;
 
@@ -254,7 +252,8 @@ pub unsafe extern "C" fn update_table_txn_builder_with_operation_metrics(
     unsafe { result.into_extern_result(&engine) }
 }
 
-/// Supplies one connector-defined `commitInfo` row to the update builder.
+/// Supplies one connector-defined `commitInfo` row for an imperative update.
+/// A declarative build accepts this setting, but commit returns `UnsupportedError`.
 ///
 /// Repeated calls replace the previous row. Kernel-owned fields and dedicated operation
 /// parameters or metrics take precedence over same-named fields in this row.

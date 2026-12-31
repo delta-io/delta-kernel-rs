@@ -1433,7 +1433,7 @@ fn transaction(value: &SetTransaction) -> FfiSetTransaction {
     }
 }
 
-fn domain(value: &DomainMetadata) -> FfiDomainMetadata {
+pub(crate) fn domain(value: &DomainMetadata) -> FfiDomainMetadata {
     let domain = value.domain();
     let configuration = value.configuration();
     FfiDomainMetadata {

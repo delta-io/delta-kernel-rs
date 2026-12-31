@@ -364,12 +364,54 @@ pub enum CommitResponse {
     Conflict { version: Version },
 }
 
+#[cfg(any(test, feature = "internal-api"))]
+impl CommitResponse {
+    /// Checks a connector's reported file against the attempted table, version and commit type.
+    /// Preserves the connector's URL when the table directory has an equivalent encoding.
+    /// This does no I/O. The connector is responsible for catalog ratification.
+    pub fn try_committed(
+        metadata: &CommitMetadata,
+        file_meta: crate::FileMeta,
+    ) -> KernelResult<Self> {
+        let path = crate::path::ParsedLogPath::parse_commit(file_meta)?;
+        metadata
+            .log_root
+            .validate_commit_path(&path, metadata.version)?;
+        if path.file_type == crate::path::LogPathFileType::StagedCommit
+            && !metadata.commit_type.requires_catalog_committer()
+        {
+            return Err(crate::KernelError::invalid_log_path(format!(
+                "A path-based commit must be published, got {}",
+                path.location.location
+            )));
+        }
+        Ok(Self::Committed {
+            file_meta: path.location,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use url::Url;
 
     use super::*;
     use crate::path::LogRoot;
+
+    #[test]
+    fn committed_response_preserves_equivalent_table_url() -> KernelResult<()> {
+        let metadata = CommitMetadata::new_unchecked(Url::parse("s3://bucket/t%61ble/")?, 42)?;
+        let location = Url::parse("s3://bucket/table/_delta_log/00000000000000000042.json")?;
+        let file = crate::FileMeta::new(location, 1234, 56);
+
+        let response = CommitResponse::try_committed(&metadata, file.clone())?;
+
+        let CommitResponse::Committed { file_meta } = response else {
+            panic!("expected a committed response");
+        };
+        assert_eq!(file_meta, file);
+        Ok(())
+    }
 
     #[test]
     fn test_commit_metadata() {

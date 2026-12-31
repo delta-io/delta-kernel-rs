@@ -62,6 +62,8 @@ mod type_descriptor;
 pub mod checkpoint;
 pub mod column_default;
 pub mod commit_range;
+#[cfg(feature = "declarative-plans")]
+pub mod committer;
 pub mod delta_types;
 mod domain_metadata;
 pub use domain_metadata::{
