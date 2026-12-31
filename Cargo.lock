@@ -1556,6 +1556,7 @@ dependencies = [
  "parquet 59.3.0",
  "parquet 60.0.0",
  "paste",
+ "peak_alloc",
  "percent-encoding",
  "prost 0.13.5",
  "prost-build",

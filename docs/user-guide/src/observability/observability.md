@@ -204,16 +204,15 @@ does not emit the handler event.
 | `JsonWriteCompleted` | `duration`, `bytes_written` | One `JsonHandler::write_json_file` call. File size is absent on error. |
 | `ParquetWriteCompleted` | `duration`, `bytes_written` | One `ParquetHandler::write_parquet_file` call. File size is absent on error. |
 | `JsonReadCompleted` | `num_files`, `bytes_read` | One `JsonHandler::read_json_files` call completed. `bytes_read` is the sum of on-disk file sizes. |
-| `ParquetReadCompleted` | `num_files`, `bytes_read` | One `ParquetHandler::read_parquet_files` call completed. `bytes_read` is the sum of on-disk file sizes. |
+| `ParquetReadCompleted` | `num_files`, `bytes_read` | A Parquet data iterator, including an exact read, was exhausted or dropped. `bytes_read` sums on-disk file sizes even for partial reads. |
 | `CrcReadSuccess` | `ctx.operation_id`, `ctx.correlation_id`, `duration`, `bytes_read` | One CRC file read and parsed successfully. `bytes_read` is the raw byte count from storage. |
 | `CrcReadFailure` | `ctx.operation_id`, `ctx.correlation_id`, `reason` | An attempted CRC read failed. The reason distinguishes missing files, empty files, parsing or validation failures, storage errors, and cancellation. An unset or unrecognized reason reports `error`. Non-cancellation failures allow log replay. |
 
 > [!NOTE]
-> If you implement a custom `JsonHandler` or `ParquetHandler`, call
-> `delta_kernel::metrics::emit_json_read_completed` or
-> `emit_parquet_read_completed` once per read call so connectors that install
-> the metrics layer still see those events from your handler. Create a `MetricId` when the read
-> starts and pass it as the first argument at completion, including on early iterator drop.
+> JSON and Parquet reads that fail before returning an iterator emit no completion event.
+> If you implement a custom `JsonHandler` or `ParquetHandler`, create a `MetricId` when the
+> read starts. Pass it to `delta_kernel::metrics::emit_json_read_completed` or
+> `emit_parquet_read_completed` once when the iterator is exhausted or dropped.
 
 ### Domain metadata reads
 

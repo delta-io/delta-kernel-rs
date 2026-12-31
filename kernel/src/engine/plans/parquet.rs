@@ -9,13 +9,15 @@ use crate::plans::{IoOperation, Operation, PlanBuilder, PlanExecutor};
 use crate::schema::SchemaRef;
 use crate::{
     EngineData, FileDataReadResultIterator, FileMeta, FileSize, KernelError, KernelResult,
-    KernelResultIterator, ParquetFooter, ParquetHandler, PredicateRef,
+    KernelResultIterator, ParquetFooter, ParquetHandler, ParquetReadOptions, PredicateRef,
 };
 
 /// A [`ParquetHandler`] that delegates to a [`PlanExecutor`].
 ///
-/// Operations not yet implemented on the plan-execution path delegate to `fallback` when one is
-/// configured, and otherwise return an unsupported error.
+/// Plain reads use the executor even when a cancellation token is supplied. Cancellation is
+/// checked before execution and between batches. It cannot interrupt an in-flight executor call.
+/// Operations the executor does not support delegate to `fallback` when configured, and otherwise
+/// return an unsupported error.
 pub struct PlanBasedParquetHandler {
     executor: Arc<dyn PlanExecutor>,
     fallback: Option<Arc<dyn ParquetHandler>>,
@@ -50,6 +52,20 @@ impl ParquetHandler for PlanBasedParquetHandler {
             .into_data()
     }
 
+    fn read_parquet_file_with_options(
+        &self,
+        file: &FileMeta,
+        read_schema: SchemaRef,
+        options: ParquetReadOptions,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        if let Some(fallback) = &self.fallback
+            && !options.is_plain()
+        {
+            return fallback.read_parquet_file_with_options(file, read_schema, options);
+        }
+        options.read_with_legacy_handler(self, file, read_schema)
+    }
+
     fn write_parquet_file(
         &self,
         location: Url,
@@ -80,18 +96,25 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
+    use rstest::rstest;
     use tempfile::tempdir;
+    use test_utils::get_column;
     use url::Url;
 
     use super::PlanBasedParquetHandler;
     use crate::arrow::array::{Array, Int64Array, RecordBatch};
+    use crate::engine::CountingEngine;
     use crate::engine::arrow_conversion::TryIntoKernel as _;
-    use crate::engine::arrow_data::ArrowEngineData;
+    use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
     use crate::engine::sync::SyncEngine;
     use crate::engine::sync::plan::SyncPlanExecutor;
+    use crate::expressions::{col, lit};
     use crate::parquet::arrow::arrow_writer::ArrowWriter;
     use crate::schema::{SchemaRef, schema_ref};
-    use crate::{Engine as _, EngineData, FileMeta, ParquetHandler as _};
+    use crate::unit_test_utils::TestCancellationToken;
+    use crate::{
+        Engine as _, EngineData, FileMeta, KernelError, ParquetHandler as _, ParquetReadOptions,
+    };
 
     fn make_handler() -> PlanBasedParquetHandler {
         PlanBasedParquetHandler::new(
@@ -106,6 +129,58 @@ mod tests {
             Arc::new(Int64Array::from(vec![1, 2, 3])) as Arc<dyn Array>,
         )])
         .unwrap()
+    }
+
+    #[rstest]
+    fn exact_read_requires_fallback_only_for_advanced_options(
+        #[values(false, true)] with_fallback: bool,
+        #[values(false, true)] filtered: bool,
+        #[values(false, true)] with_token: bool,
+    ) {
+        // GIVEN: The executor supports plain reads. Only the fallback can filter rows.
+        let dir = tempdir().unwrap();
+        let (file, schema) =
+            make_test_parquet_file(&dir.path().join("data.parquet"), &single_column_batch());
+        let fallback = CountingEngine::new(Arc::new(SyncEngine::new()));
+        let handler = PlanBasedParquetHandler::new(
+            Arc::new(SyncPlanExecutor::default()),
+            with_fallback.then(|| fallback.parquet_handler()),
+        );
+        let mut options = ParquetReadOptions::default();
+        if with_token {
+            options = options.with_cancellation_token(Arc::new(TestCancellationToken::default()));
+        }
+        if filtered {
+            options = options
+                .with_row_filter(Arc::new(col!("value").gt(lit(1i64))))
+                .with_result_offset(1)
+                .with_result_limit(1);
+        }
+
+        // WHEN: Read all rows or skip the first matching row.
+        let result = handler.read_parquet_file_with_options(&file, schema, options);
+
+        // THEN: Only filtered reads use the fallback, regardless of the cancellation token.
+        assert_eq!(
+            fallback.parquet.op_count(),
+            u64::from(filtered && with_fallback)
+        );
+        if filtered && !with_fallback {
+            let error = result.err().unwrap();
+            assert!(matches!(
+                error.without_backtrace(),
+                KernelError::Unsupported(_)
+            ));
+            return;
+        }
+        let values: Vec<_> = result
+            .unwrap()
+            .flat_map(|batch| {
+                let batch = batch.try_into_record_batch().unwrap();
+                get_column!(batch, "value", Int64Array).values().to_vec()
+            })
+            .collect();
+        assert_eq!(values, if filtered { vec![3] } else { vec![1, 2, 3] });
     }
 
     #[test]
