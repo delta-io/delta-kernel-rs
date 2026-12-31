@@ -1081,6 +1081,36 @@ mod tests {
         FFIKernelError::InvalidIntervalError,
         "not divisible by"
     )]
+    #[case::fractional_hour(
+        1,
+        FfiIntervalDayToSecondType::IntervalHour,
+        FFIKernelError::InvalidIntervalError,
+        "not divisible by"
+    )]
+    #[case::fractional_minute(
+        1_000_000,
+        FfiIntervalDayToSecondType::IntervalMinute,
+        FFIKernelError::InvalidIntervalError,
+        "not divisible by"
+    )]
+    #[case::fractional_day_to_hour(
+        1,
+        FfiIntervalDayToSecondType::IntervalDayToHour,
+        FFIKernelError::InvalidIntervalError,
+        "not divisible by"
+    )]
+    #[case::fractional_day_to_minute(
+        1_000_000,
+        FfiIntervalDayToSecondType::IntervalDayToMinute,
+        FFIKernelError::InvalidIntervalError,
+        "not divisible by"
+    )]
+    #[case::fractional_hour_to_minute(
+        1_000_000,
+        FfiIntervalDayToSecondType::IntervalHourToMinute,
+        FFIKernelError::InvalidIntervalError,
+        "not divisible by"
+    )]
     fn interval_day_time_literal_rejects_misaligned_value(
         #[case] micros: i64,
         #[case] qualifier: FfiIntervalDayToSecondType,

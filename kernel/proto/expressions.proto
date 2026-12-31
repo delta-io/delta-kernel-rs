@@ -90,7 +90,8 @@ message IntervalYearMonthData {
 }
 
 message IntervalDayTimeData {
-  // Signed microsecond count, aligned to the qualifier's end unit.
+  // Signed microsecond count. DAY-, HOUR- and MINUTE-ending qualifiers require whole multiples
+  // of their end unit; SECOND-ending qualifiers accept any microsecond count.
   int64 micros = 1;
   // Qualifier used to interpret and validate the microsecond count.
   delta.kernel.schema.IntervalDayTimeType interval_type = 2;

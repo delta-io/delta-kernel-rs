@@ -835,39 +835,84 @@ mod tests {
         );
         assert_eq!(
             builder.lists[0][4],
-            VisitedField::new("day", "interval day", true, None)
+            VisitedField::new(
+                "day",
+                "interval day",
+                true, /* is_nullable */
+                /* children */ None
+            )
         );
         assert_eq!(
             builder.lists[0][5],
-            VisitedField::new("hour", "interval hour", true, None)
+            VisitedField::new(
+                "hour",
+                "interval hour",
+                true, /* is_nullable */
+                /* children */ None
+            )
         );
         assert_eq!(
             builder.lists[0][6],
-            VisitedField::new("minute", "interval minute", true, None)
+            VisitedField::new(
+                "minute",
+                "interval minute",
+                true, /* is_nullable */
+                /* children */ None
+            )
         );
         assert_eq!(
             builder.lists[0][7],
-            VisitedField::new("second", "interval second", true, None)
+            VisitedField::new(
+                "second",
+                "interval second",
+                true, /* is_nullable */
+                /* children */ None
+            )
         );
         assert_eq!(
             builder.lists[0][8],
-            VisitedField::new("day_to_hour", "interval day to hour", true, None)
+            VisitedField::new(
+                "day_to_hour",
+                "interval day to hour",
+                true, /* is_nullable */
+                /* children */ None
+            )
         );
         assert_eq!(
             builder.lists[0][9],
-            VisitedField::new("day_to_minute", "interval day to minute", true, None)
+            VisitedField::new(
+                "day_to_minute",
+                "interval day to minute",
+                true, /* is_nullable */
+                /* children */ None
+            )
         );
         assert_eq!(
             builder.lists[0][10],
-            VisitedField::new("hour_to_minute", "interval hour to minute", true, None)
+            VisitedField::new(
+                "hour_to_minute",
+                "interval hour to minute",
+                true, /* is_nullable */
+                /* children */ None
+            )
         );
         assert_eq!(
             builder.lists[0][11],
-            VisitedField::new("hour_to_second", "interval hour to second", true, None)
+            VisitedField::new(
+                "hour_to_second",
+                "interval hour to second",
+                true, /* is_nullable */
+                /* children */ None
+            )
         );
         assert_eq!(
             builder.lists[0][12],
-            VisitedField::new("minute_to_second", "interval minute to second", true, None)
+            VisitedField::new(
+                "minute_to_second",
+                "interval minute to second",
+                true, /* is_nullable */
+                /* children */ None
+            )
         );
 
         let nested_child_list_id = builder.lists[0][13].children.unwrap();
