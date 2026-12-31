@@ -1,0 +1,28 @@
+Reading table at ../../../../ffi/tests/read-table-testing/interval-day-time-narrowed/
+version: 0
+
+Schema:
+├─ id: integer
+├─ day_period: interval day
+├─ hour_period: interval hour
+├─ minute_period: interval minute
+├─ second_period: interval second
+├─ day_to_hour_period: interval day to hour
+├─ day_to_minute_period: interval day to minute
+├─ day_to_second_period: interval day to second
+├─ hour_to_minute_period: interval hour to minute
+├─ hour_to_second_period: interval hour to second
+└─ minute_to_second_period: interval minute to second
+
+Scan schema:
+├─ id: integer
+├─ day_period: interval day
+├─ hour_period: interval hour
+├─ minute_period: interval minute
+├─ second_period: interval second
+├─ day_to_hour_period: interval day to hour
+├─ day_to_minute_period: interval day to minute
+├─ day_to_second_period: interval day to second
+├─ hour_to_minute_period: interval hour to minute
+├─ hour_to_second_period: interval hour to second
+└─ minute_to_second_period: interval minute to second

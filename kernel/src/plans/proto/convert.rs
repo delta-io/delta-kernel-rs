@@ -9,6 +9,8 @@ use super::schema::data_type::Kind as DataTypeKind;
 use super::schema::metadata_value::Value as MetadataValueKind;
 use super::schema::primitive_type::Kind as PrimitiveTypeKind;
 use super::schema::{
+    IntervalDayTimeType as ProtoIntervalDayTimeType,
+    IntervalDayToSecondKind as ProtoIntervalDayToSecondKind,
     IntervalYearMonthType as ProtoIntervalYearMonthType,
     IntervalYearToMonthKind as ProtoIntervalYearToMonthKind, SimplePrimitiveType as Simple,
 };
@@ -18,10 +20,11 @@ use super::{
 use crate::expressions::{
     ArrayData, BinaryExpression, BinaryExpressionOp, BinaryPredicate, BinaryPredicateOp, CastMode,
     ColumnName, DecimalData, Expression, ExpressionFieldPatch, ExpressionStructPatch,
-    IntervalYearMonthData, JunctionPredicate, JunctionPredicateOp, MUMBLING_BITMAP_CONTAINS_NAME,
-    MapData, MapToStructExpression, MapToStructOptions, OpaqueExpression, OpaquePredicate,
-    ParseJsonExpression, Predicate, Scalar, StructData, UnaryExpression, UnaryExpressionOp,
-    UnaryPredicate, UnaryPredicateOp, VariadicExpression, VariadicExpressionOp,
+    IntervalDayTimeData, IntervalYearMonthData, JunctionPredicate, JunctionPredicateOp,
+    MUMBLING_BITMAP_CONTAINS_NAME, MapData, MapToStructExpression, MapToStructOptions,
+    OpaqueExpression, OpaquePredicate, ParseJsonExpression, Predicate, Scalar, StructData,
+    UnaryExpression, UnaryExpressionOp, UnaryPredicate, UnaryPredicateOp, VariadicExpression,
+    VariadicExpressionOp,
 };
 use crate::file_namer::FileNamer;
 use crate::plans::ir::nodes::{
@@ -816,7 +819,7 @@ impl From<&Scalar> for proto_expr::Scalar {
             Scalar::Timestamp(v) => Value::Timestamp(*v),
             Scalar::TimestampNtz(v) => Value::TimestampNtz(*v),
             Scalar::IntervalYearMonth(v) => Value::IntervalYearMonthData(v.into()),
-            Scalar::IntervalDayTime(v) => Value::IntervalDayTime(v.micros()),
+            Scalar::IntervalDayTime(v) => Value::IntervalDayTimeData(v.into()),
             Scalar::Date(v) => Value::Date(*v),
             Scalar::Binary(v) => Value::Binary(v.clone()),
             Scalar::Decimal(decimal) => Value::Decimal(decimal.into()),
@@ -842,6 +845,15 @@ impl From<&IntervalYearMonthData> for proto_expr::IntervalYearMonthData {
     fn from(value: &IntervalYearMonthData) -> Self {
         Self {
             months: value.months(),
+            interval_type: Some(value.ty().into()),
+        }
+    }
+}
+
+impl From<&IntervalDayTimeData> for proto_expr::IntervalDayTimeData {
+    fn from(value: &IntervalDayTimeData) -> Self {
+        Self {
+            micros: value.micros(),
             interval_type: Some(value.ty().into()),
         }
     }
@@ -947,8 +959,8 @@ impl From<&PrimitiveType> for proto_schema::PrimitiveType {
             PrimitiveType::IntervalYearMonth(qualifier) => {
                 PrimitiveTypeKind::IntervalYearMonth(qualifier.into())
             }
-            PrimitiveType::IntervalDayTime(_) => {
-                PrimitiveTypeKind::Simple(Simple::IntervalDayTime as i32)
+            PrimitiveType::IntervalDayTime(qualifier) => {
+                PrimitiveTypeKind::IntervalDayTime(qualifier.into())
             }
         };
         proto_schema::PrimitiveType { kind: Some(kind) }
@@ -971,6 +983,36 @@ impl From<&IntervalYearToMonthType> for ProtoIntervalYearMonthType {
             IntervalYearToMonthType::IntervalMonth => ProtoIntervalYearToMonthKind::IntervalMonth,
             IntervalYearToMonthType::IntervalYearToMonth => {
                 ProtoIntervalYearToMonthKind::IntervalYearToMonth
+            }
+        };
+        Self { kind: kind as i32 }
+    }
+}
+
+impl From<&IntervalDayToSecondType> for ProtoIntervalDayTimeType {
+    fn from(qualifier: &IntervalDayToSecondType) -> Self {
+        let kind = match qualifier {
+            IntervalDayToSecondType::IntervalDay => ProtoIntervalDayToSecondKind::IntervalDay,
+            IntervalDayToSecondType::IntervalHour => ProtoIntervalDayToSecondKind::IntervalHour,
+            IntervalDayToSecondType::IntervalMinute => ProtoIntervalDayToSecondKind::IntervalMinute,
+            IntervalDayToSecondType::IntervalSecond => ProtoIntervalDayToSecondKind::IntervalSecond,
+            IntervalDayToSecondType::IntervalDayToHour => {
+                ProtoIntervalDayToSecondKind::IntervalDayToHour
+            }
+            IntervalDayToSecondType::IntervalDayToMinute => {
+                ProtoIntervalDayToSecondKind::IntervalDayToMinute
+            }
+            IntervalDayToSecondType::IntervalDayToSecond => {
+                ProtoIntervalDayToSecondKind::IntervalDayToSecond
+            }
+            IntervalDayToSecondType::IntervalHourToMinute => {
+                ProtoIntervalDayToSecondKind::IntervalHourToMinute
+            }
+            IntervalDayToSecondType::IntervalHourToSecond => {
+                ProtoIntervalDayToSecondKind::IntervalHourToSecond
+            }
+            IntervalDayToSecondType::IntervalMinuteToSecond => {
+                ProtoIntervalDayToSecondKind::IntervalMinuteToSecond
             }
         };
         Self { kind: kind as i32 }
@@ -1164,9 +1206,6 @@ impl TryFrom<proto_schema::PrimitiveType> for PrimitiveType {
                     Simple::Timestamp => PrimitiveType::Timestamp,
                     Simple::TimestampNtz => PrimitiveType::TimestampNtz,
                     Simple::Void => PrimitiveType::Void,
-                    Simple::IntervalDayTime => PrimitiveType::interval_day_time(
-                        IntervalDayToSecondType::IntervalDayToSecond,
-                    ),
                     Simple::Unspecified => {
                         return Err(KernelError::schema("SimplePrimitiveType is unspecified"));
                     }
@@ -1175,6 +1214,9 @@ impl TryFrom<proto_schema::PrimitiveType> for PrimitiveType {
             PrimitiveTypeKind::Decimal(decimal) => PrimitiveType::Decimal(decimal.try_into()?),
             PrimitiveTypeKind::IntervalYearMonth(qualifier) => {
                 PrimitiveType::IntervalYearMonth(qualifier.try_into()?)
+            }
+            PrimitiveTypeKind::IntervalDayTime(qualifier) => {
+                PrimitiveType::IntervalDayTime(qualifier.try_into()?)
             }
             #[cfg(feature = "geo-type-in-dev")]
             PrimitiveTypeKind::Geometry(geometry) => {
@@ -1213,6 +1255,36 @@ impl TryFrom<ProtoIntervalYearMonthType> for IntervalYearToMonthType {
             ProtoIntervalYearToMonthKind::IntervalYearToMonth => Ok(Self::IntervalYearToMonth),
             ProtoIntervalYearToMonthKind::Unspecified => Err(KernelError::schema(
                 "IntervalYearToMonthKind is unspecified",
+            )),
+        }
+    }
+}
+
+impl TryFrom<ProtoIntervalDayTimeType> for IntervalDayToSecondType {
+    type Error = KernelError;
+
+    fn try_from(proto: ProtoIntervalDayTimeType) -> KernelResult<Self> {
+        let kind = ProtoIntervalDayToSecondKind::try_from(proto.kind).map_err(|_| {
+            KernelError::schema(format!(
+                "unknown IntervalDayToSecondKind value: {}",
+                proto.kind
+            ))
+        })?;
+        match kind {
+            ProtoIntervalDayToSecondKind::IntervalDay => Ok(Self::IntervalDay),
+            ProtoIntervalDayToSecondKind::IntervalHour => Ok(Self::IntervalHour),
+            ProtoIntervalDayToSecondKind::IntervalMinute => Ok(Self::IntervalMinute),
+            ProtoIntervalDayToSecondKind::IntervalSecond => Ok(Self::IntervalSecond),
+            ProtoIntervalDayToSecondKind::IntervalDayToHour => Ok(Self::IntervalDayToHour),
+            ProtoIntervalDayToSecondKind::IntervalDayToMinute => Ok(Self::IntervalDayToMinute),
+            ProtoIntervalDayToSecondKind::IntervalDayToSecond => Ok(Self::IntervalDayToSecond),
+            ProtoIntervalDayToSecondKind::IntervalHourToMinute => Ok(Self::IntervalHourToMinute),
+            ProtoIntervalDayToSecondKind::IntervalHourToSecond => Ok(Self::IntervalHourToSecond),
+            ProtoIntervalDayToSecondKind::IntervalMinuteToSecond => {
+                Ok(Self::IntervalMinuteToSecond)
+            }
+            ProtoIntervalDayToSecondKind::Unspecified => Err(KernelError::schema(
+                "IntervalDayToSecondKind is unspecified",
             )),
         }
     }
@@ -1335,7 +1407,7 @@ mod tests {
 
     #[cfg(feature = "geo-type-in-dev")]
     use super::EdgeAlgo;
-    use super::{JoinKeyPrimitive, JoinKeyTypeKind};
+    use super::{JoinKeyPrimitive, JoinKeyTypeKind, ProtoIntervalDayToSecondKind};
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
     use crate::expressions::{
         ArrayData, BinaryExpressionOp, BinaryPredicateOp, ColumnName, DecimalData, Expression,
@@ -1373,6 +1445,7 @@ mod tests {
     #[cfg(feature = "geo-type-in-dev")]
     use crate::schema::{EdgeInterpolationAlgorithm, GeographyType, GeometryType};
     use crate::table_properties::ParquetCompressionCodec;
+    use crate::unit_test_utils::assert_result_error_with_message;
     use crate::{FileMeta, FileSlice, KernelError, KernelResult};
 
     // === Test helpers ===
@@ -2860,6 +2933,10 @@ mod tests {
         Scalar::interval_year_month(24, IntervalYearToMonthType::IntervalYear).unwrap(),
         "interval_year_month"
     )]
+    #[case(
+        Scalar::interval_day_time(86_400_000_000, IntervalDayToSecondType::IntervalDay).unwrap(),
+        "interval_day_time"
+    )]
     #[case(Scalar::Date(9), "date")]
     #[case(Scalar::Binary(vec![1, 2, 3]), "binary")]
     #[case(
@@ -2906,7 +2983,7 @@ mod tests {
             Value::Timestamp(_) => "timestamp",
             Value::TimestampNtz(_) => "timestamp_ntz",
             Value::IntervalYearMonthData(_) => "interval_year_month",
-            Value::IntervalDayTime(_) => "interval_day_time",
+            Value::IntervalDayTimeData(_) => "interval_day_time",
             Value::Date(_) => "date",
             Value::Binary(_) => "binary",
             Value::Decimal(_) => "decimal",
@@ -2920,26 +2997,82 @@ mod tests {
 
     #[rstest]
     #[case(
-        Scalar::interval_day_time(-5, IntervalDayToSecondType::IntervalDayToSecond).unwrap(),
-        proto_expr::scalar::Value::IntervalDayTime(-5)
+        -5,
+        IntervalDayToSecondType::IntervalDayToSecond,
+        ProtoIntervalDayToSecondKind::IntervalDayToSecond
     )]
     #[case(
-        Scalar::interval_day_time(i64::MAX, IntervalDayToSecondType::IntervalDayToSecond).unwrap(),
-        proto_expr::scalar::Value::IntervalDayTime(i64::MAX)
+        i64::MAX,
+        IntervalDayToSecondType::IntervalDayToSecond,
+        ProtoIntervalDayToSecondKind::IntervalDayToSecond
     )]
     #[case(
-        Scalar::interval_day_time(86_400_000_000, IntervalDayToSecondType::IntervalDay).unwrap(),
-        proto_expr::scalar::Value::IntervalDayTime(86_400_000_000)
+        i64::MIN,
+        IntervalDayToSecondType::IntervalDayToSecond,
+        ProtoIntervalDayToSecondKind::IntervalDayToSecond
     )]
     #[case(
-        Scalar::interval_day_time(93_600_000_000, IntervalDayToSecondType::IntervalDayToHour).unwrap(),
-        proto_expr::scalar::Value::IntervalDayTime(93_600_000_000)
+        86_400_000_000,
+        IntervalDayToSecondType::IntervalDay,
+        ProtoIntervalDayToSecondKind::IntervalDay
     )]
-    fn from_interval_day_time_scalar_preserves_payload(
-        #[case] scalar: Scalar,
-        #[case] expected: proto_expr::scalar::Value,
+    #[case(
+        3_600_000_000,
+        IntervalDayToSecondType::IntervalHour,
+        ProtoIntervalDayToSecondKind::IntervalHour
+    )]
+    #[case(
+        60_000_000,
+        IntervalDayToSecondType::IntervalMinute,
+        ProtoIntervalDayToSecondKind::IntervalMinute
+    )]
+    #[case(
+        123_456,
+        IntervalDayToSecondType::IntervalSecond,
+        ProtoIntervalDayToSecondKind::IntervalSecond
+    )]
+    #[case(
+        90_000_000_000,
+        IntervalDayToSecondType::IntervalDayToHour,
+        ProtoIntervalDayToSecondKind::IntervalDayToHour
+    )]
+    #[case(
+        86_460_000_000,
+        IntervalDayToSecondType::IntervalDayToMinute,
+        ProtoIntervalDayToSecondKind::IntervalDayToMinute
+    )]
+    #[case(
+        86_400_000_001,
+        IntervalDayToSecondType::IntervalDayToSecond,
+        ProtoIntervalDayToSecondKind::IntervalDayToSecond
+    )]
+    #[case(
+        3_660_000_000,
+        IntervalDayToSecondType::IntervalHourToMinute,
+        ProtoIntervalDayToSecondKind::IntervalHourToMinute
+    )]
+    #[case(
+        3_600_000_001,
+        IntervalDayToSecondType::IntervalHourToSecond,
+        ProtoIntervalDayToSecondKind::IntervalHourToSecond
+    )]
+    #[case(
+        60_000_001,
+        IntervalDayToSecondType::IntervalMinuteToSecond,
+        ProtoIntervalDayToSecondKind::IntervalMinuteToSecond
+    )]
+    fn from_interval_day_time_scalar_preserves_payload_and_qualifier(
+        #[case] micros: i64,
+        #[case] qualifier: IntervalDayToSecondType,
+        #[case] expected_kind: ProtoIntervalDayToSecondKind,
     ) {
-        assert_eq!(scalar_value_of(scalar), expected);
+        let proto = scalar_value_of(Scalar::interval_day_time(micros, qualifier).unwrap());
+        let proto_expr::scalar::Value::IntervalDayTimeData(data) = proto else {
+            panic!("expected interval day-time data");
+        };
+
+        assert_eq!(data.micros, micros);
+        assert_eq!(data.interval_type.unwrap().kind, expected_kind as i32);
     }
 
     #[rstest]
@@ -2997,14 +3130,14 @@ mod tests {
     #[case(IntervalDayToSecondType::IntervalHourToMinute)]
     #[case(IntervalDayToSecondType::IntervalHourToSecond)]
     #[case(IntervalDayToSecondType::IntervalMinuteToSecond)]
-    fn from_interval_day_time_null_encodes_generic_type(#[case] dtype: IntervalDayToSecondType) {
+    fn from_interval_day_time_null_preserves_qualifier(#[case] dtype: IntervalDayToSecondType) {
         let scalar = Scalar::Null(DataType::interval_day_time(dtype));
         let proto_expr::scalar::Value::Null(data_type) = scalar_value_of(scalar) else {
             panic!("expected a null scalar");
         };
         assert_eq!(
             DataType::try_from(data_type).unwrap(),
-            DataType::INTERVAL_DAY_TIME
+            DataType::interval_day_time(dtype)
         );
     }
 
@@ -3176,18 +3309,6 @@ mod tests {
         proto_schema::SimplePrimitiveType::TimestampNtz
     )]
     #[case(PrimitiveType::Void, proto_schema::SimplePrimitiveType::Void)]
-    #[case(
-        PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalDayToSecond),
-        proto_schema::SimplePrimitiveType::IntervalDayTime
-    )]
-    #[case(
-        PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalDay),
-        proto_schema::SimplePrimitiveType::IntervalDayTime
-    )]
-    #[case(
-        PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalMinuteToSecond),
-        proto_schema::SimplePrimitiveType::IntervalDayTime
-    )]
     fn from_primitive_type(
         #[case] primitive: PrimitiveType,
         #[case] expected: proto_schema::SimplePrimitiveType,
@@ -3223,6 +3344,63 @@ mod tests {
             encoded.kind.as_ref()
         else {
             panic!("expected an interval year-month primitive type");
+        };
+
+        assert_eq!(interval_type.kind, expected_kind as i32);
+        assert_eq!(PrimitiveType::try_from(encoded).unwrap(), primitive);
+    }
+
+    #[rstest]
+    #[case(
+        IntervalDayToSecondType::IntervalDay,
+        proto_schema::IntervalDayToSecondKind::IntervalDay
+    )]
+    #[case(
+        IntervalDayToSecondType::IntervalHour,
+        proto_schema::IntervalDayToSecondKind::IntervalHour
+    )]
+    #[case(
+        IntervalDayToSecondType::IntervalMinute,
+        proto_schema::IntervalDayToSecondKind::IntervalMinute
+    )]
+    #[case(
+        IntervalDayToSecondType::IntervalSecond,
+        proto_schema::IntervalDayToSecondKind::IntervalSecond
+    )]
+    #[case(
+        IntervalDayToSecondType::IntervalDayToHour,
+        proto_schema::IntervalDayToSecondKind::IntervalDayToHour
+    )]
+    #[case(
+        IntervalDayToSecondType::IntervalDayToMinute,
+        proto_schema::IntervalDayToSecondKind::IntervalDayToMinute
+    )]
+    #[case(
+        IntervalDayToSecondType::IntervalDayToSecond,
+        proto_schema::IntervalDayToSecondKind::IntervalDayToSecond
+    )]
+    #[case(
+        IntervalDayToSecondType::IntervalHourToMinute,
+        proto_schema::IntervalDayToSecondKind::IntervalHourToMinute
+    )]
+    #[case(
+        IntervalDayToSecondType::IntervalHourToSecond,
+        proto_schema::IntervalDayToSecondKind::IntervalHourToSecond
+    )]
+    #[case(
+        IntervalDayToSecondType::IntervalMinuteToSecond,
+        proto_schema::IntervalDayToSecondKind::IntervalMinuteToSecond
+    )]
+    fn from_interval_day_time_primitive_type(
+        #[case] qualifier: IntervalDayToSecondType,
+        #[case] expected_kind: proto_schema::IntervalDayToSecondKind,
+    ) {
+        let primitive = PrimitiveType::interval_day_time(qualifier);
+        let encoded = proto_schema::PrimitiveType::from(&primitive);
+        let Some(proto_schema::primitive_type::Kind::IntervalDayTime(interval_type)) =
+            encoded.kind.as_ref()
+        else {
+            panic!("expected an interval day-time primitive type");
         };
 
         assert_eq!(interval_type.kind, expected_kind as i32);
@@ -3466,6 +3644,23 @@ mod tests {
         assert_schema_round_trips(schema);
     }
 
+    #[test]
+    fn round_trip_day_time_schema_qualifiers() {
+        let schema = schema! {
+            nullable "day": (DataType::interval_day_time(IntervalDayToSecondType::IntervalDay)),
+            nullable "hour": (DataType::interval_day_time(IntervalDayToSecondType::IntervalHour)),
+            nullable "minute": (DataType::interval_day_time(IntervalDayToSecondType::IntervalMinute)),
+            nullable "second": (DataType::interval_day_time(IntervalDayToSecondType::IntervalSecond)),
+            nullable "day_to_hour": (DataType::interval_day_time(IntervalDayToSecondType::IntervalDayToHour)),
+            nullable "day_to_minute": (DataType::interval_day_time(IntervalDayToSecondType::IntervalDayToMinute)),
+            nullable "day_to_second": (DataType::interval_day_time(IntervalDayToSecondType::IntervalDayToSecond)),
+            nullable "hour_to_minute": (DataType::interval_day_time(IntervalDayToSecondType::IntervalHourToMinute)),
+            nullable "hour_to_second": (DataType::interval_day_time(IntervalDayToSecondType::IntervalHourToSecond)),
+            nullable "minute_to_second": (DataType::interval_day_time(IntervalDayToSecondType::IntervalMinuteToSecond)),
+        };
+        assert_schema_round_trips(schema);
+    }
+
     /// The proto `VariantType` is currently opaque, so any variant (even a shredded one)
     /// decodes to the canonical unshredded form rather than round-tripping its inner struct.
     #[test]
@@ -3525,6 +3720,12 @@ mod tests {
         )))
     }
 
+    fn interval_day_time_data_type(kind: i32) -> proto_schema::DataType {
+        primitive_data_type(Some(proto_schema::primitive_type::Kind::IntervalDayTime(
+            proto_schema::IntervalDayTimeType { kind },
+        )))
+    }
+
     #[rstest]
     #[case::missing_data_type_kind(proto_schema::DataType { kind: None })]
     #[case::missing_primitive_kind(primitive_data_type(None))]
@@ -3564,6 +3765,30 @@ mod tests {
     })]
     fn data_type_decode_rejects_invalid(#[case] proto: proto_schema::DataType) {
         assert!(DataType::try_from(proto).is_err());
+    }
+
+    #[rstest]
+    #[case::legacy_tag(
+        simple_primitive_data_type(15),
+        "unknown SimplePrimitiveType value: 15"
+    )]
+    #[case::unspecified_kind(
+        interval_day_time_data_type(proto_schema::IntervalDayToSecondKind::Unspecified as i32),
+        "IntervalDayToSecondKind is unspecified"
+    )]
+    #[case::negative_kind(
+        interval_day_time_data_type(-1),
+        "unknown IntervalDayToSecondKind value: -1"
+    )]
+    #[case::unknown_kind(
+        interval_day_time_data_type(999),
+        "unknown IntervalDayToSecondKind value: 999"
+    )]
+    fn interval_day_time_decode_reports_invalid_encoding(
+        #[case] proto: proto_schema::DataType,
+        #[case] expected_message: &str,
+    ) {
+        assert_result_error_with_message(DataType::try_from(proto), expected_message);
     }
 
     #[test]

@@ -154,6 +154,10 @@ struct IntervalYearMonth {
   int32_t months;
   enum FfiIntervalYearToMonthType qualifier;
 };
+struct IntervalDayTime {
+  int64_t micros;
+  enum FfiIntervalDayToSecondType qualifier;
+};
 typedef struct {
   size_t list_count;
   ExpressionItemList* lists;
@@ -178,6 +182,7 @@ struct Literal {
     int32_t integer_data;
     int64_t long_data;
     struct IntervalYearMonth interval_year_month;
+    struct IntervalDayTime interval_day_time;
     int16_t short_data;
     int8_t byte_data;
     float float_data;
@@ -270,11 +275,17 @@ void visit_expr_interval_year_month_literal(
   lit->value.interval_year_month.qualifier = qualifier;
   put_expr_item(data, sibling_list_id, lit, Literal);
 }
-DEFINE_SIMPLE_SCALAR(
-    visit_expr_interval_day_time_literal,
-    IntervalDayTime,
-    int64_t,
-    long_data);
+void visit_expr_interval_day_time_literal(
+    void* data,
+    uintptr_t sibling_list_id,
+    int64_t micros,
+    enum FfiIntervalDayToSecondType qualifier) {
+  struct Literal* lit = malloc(sizeof(struct Literal));
+  lit->type = IntervalDayTime;
+  lit->value.interval_day_time.micros = micros;
+  lit->value.interval_day_time.qualifier = qualifier;
+  put_expr_item(data, sibling_list_id, lit, Literal);
+}
 #undef DEFINE_SIMPLE_SCALAR
 
 void visit_expr_string_literal(void* data, uintptr_t sibling_list_id, KernelStringSlice string) {

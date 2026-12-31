@@ -89,6 +89,14 @@ message IntervalYearMonthData {
   delta.kernel.schema.IntervalYearMonthType interval_type = 2;
 }
 
+message IntervalDayTimeData {
+  // Signed microsecond count. DAY-, HOUR- and MINUTE-ending qualifiers require whole multiples
+  // of their end unit; SECOND-ending qualifiers accept any microsecond count.
+  int64 micros = 1;
+  // Qualifier used to interpret and validate the microsecond count.
+  delta.kernel.schema.IntervalDayTimeType interval_type = 2;
+}
+
 message ArrayData {
   delta.kernel.schema.ArrayType array_type = 1;
   repeated Scalar elements = 2;
@@ -115,6 +123,9 @@ message StructData {
 message Scalar {
   reserved 18;
   reserved "interval_year_month";
+  // Reserved to prevent reuse of the unqualified day-time encoding.
+  reserved 19;
+  reserved "interval_day_time";
 
   oneof value {
     int32 integer = 1;
@@ -134,8 +145,8 @@ message Scalar {
     StructData struct = 15;
     ArrayData array = 16;
     MapData map = 17;
-    int64 interval_day_time = 19;   // day-time interval: signed microsecond count
     IntervalYearMonthData interval_year_month_data = 20;
+    IntervalDayTimeData interval_day_time_data = 21;
   }
 }
 

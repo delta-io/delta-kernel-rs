@@ -14,6 +14,9 @@ option java_package = "io.delta.kernel.proto.schema";
 enum SimplePrimitiveType {
   reserved 14;
   reserved "SIMPLE_PRIMITIVE_TYPE_INTERVAL_YEAR_MONTH";
+  // Reserved to prevent reuse of the unqualified day-time encoding.
+  reserved 15;
+  reserved "SIMPLE_PRIMITIVE_TYPE_INTERVAL_DAY_TIME";
 
   SIMPLE_PRIMITIVE_TYPE_UNSPECIFIED = 0;
   SIMPLE_PRIMITIVE_TYPE_STRING = 1;
@@ -29,7 +32,6 @@ enum SimplePrimitiveType {
   SIMPLE_PRIMITIVE_TYPE_TIMESTAMP = 11;
   SIMPLE_PRIMITIVE_TYPE_TIMESTAMP_NTZ = 12;
   SIMPLE_PRIMITIVE_TYPE_VOID = 13;
-  SIMPLE_PRIMITIVE_TYPE_INTERVAL_DAY_TIME = 15;
 }
 
 enum IntervalYearToMonthKind {
@@ -41,6 +43,24 @@ enum IntervalYearToMonthKind {
 
 message IntervalYearMonthType {
   IntervalYearToMonthKind kind = 1;
+}
+
+enum IntervalDayToSecondKind {
+  INTERVAL_DAY_TO_SECOND_KIND_UNSPECIFIED = 0;
+  INTERVAL_DAY_TO_SECOND_KIND_INTERVAL_DAY = 1;
+  INTERVAL_DAY_TO_SECOND_KIND_INTERVAL_HOUR = 2;
+  INTERVAL_DAY_TO_SECOND_KIND_INTERVAL_MINUTE = 3;
+  INTERVAL_DAY_TO_SECOND_KIND_INTERVAL_SECOND = 4;
+  INTERVAL_DAY_TO_SECOND_KIND_INTERVAL_DAY_TO_HOUR = 5;
+  INTERVAL_DAY_TO_SECOND_KIND_INTERVAL_DAY_TO_MINUTE = 6;
+  INTERVAL_DAY_TO_SECOND_KIND_INTERVAL_DAY_TO_SECOND = 7;
+  INTERVAL_DAY_TO_SECOND_KIND_INTERVAL_HOUR_TO_MINUTE = 8;
+  INTERVAL_DAY_TO_SECOND_KIND_INTERVAL_HOUR_TO_SECOND = 9;
+  INTERVAL_DAY_TO_SECOND_KIND_INTERVAL_MINUTE_TO_SECOND = 10;
+}
+
+message IntervalDayTimeType {
+  IntervalDayToSecondKind kind = 1;
 }
 
 // Rust uses `u8` (precision in [1,38], scale in [0,precision]); widened to uint32 because
@@ -79,6 +99,7 @@ message PrimitiveType {
     GeometryType geometry = 3;
     GeographyType geography = 4;
     IntervalYearMonthType interval_year_month = 5;
+    IntervalDayTimeType interval_day_time = 6;
   }
 }
 

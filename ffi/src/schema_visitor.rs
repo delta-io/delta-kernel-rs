@@ -25,8 +25,8 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 
 use delta_kernel::schema::{
-    ArrayType, DataType, DecimalType, IntervalDayToSecondType, MapType, MetadataKey, MetadataValue,
-    PrimitiveType, StructField, StructType,
+    ArrayType, DataType, DecimalType, MapType, MetadataKey, MetadataValue, PrimitiveType,
+    StructField, StructType,
 };
 #[cfg(feature = "geo-type-in-dev")]
 use delta_kernel::schema::{EdgeInterpolationAlgorithm, GeographyType, GeometryType};
@@ -37,8 +37,8 @@ use crate::delta_types::FfiNullableStringMap;
 use crate::panic::catch_panic;
 use crate::scan::{CMetadataMap, CMetadataValueKind};
 use crate::{
-    ErrorAllocators, ExternResult, FfiIntervalYearToMonthType, IntoExternResult, KernelStringSlice,
-    ReferenceSet, TryFromStringSlice,
+    ErrorAllocators, ExternResult, FfiIntervalDayToSecondType, FfiIntervalYearToMonthType,
+    IntoExternResult, KernelStringSlice, ReferenceSet, TryFromStringSlice,
 };
 
 /// In-progress fields created by an engine while reconstructing a Kernel schema.
@@ -556,7 +556,9 @@ pub unsafe extern "C" fn visit_field_interval_year_month(
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
-/// Visit an interval day-time field. Values store signed microsecond durations.
+/// Visit a day-time interval field with its exact qualifier.
+///
+/// `qualifier` determines the field's day-time interval type.
 ///
 /// # Safety
 ///
@@ -566,12 +568,15 @@ pub unsafe extern "C" fn visit_field_interval_year_month(
 ///
 /// `state` must be valid, and `name` must reference valid UTF-8 data for the call. Non-null
 /// `metadata` must point to a valid descriptor and callback.
+/// `qualifier` must be a valid [`FfiIntervalDayToSecondType`] variant; passing any other
+/// discriminant is undefined behavior.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn visit_field_interval_day_time(
     state: &mut KernelSchemaVisitorState,
     name: KernelStringSlice,
     nullable: bool,
     metadata: *const EngineMetadata,
+    qualifier: FfiIntervalDayToSecondType,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
     let result = catch_panic(|| {
@@ -580,7 +585,7 @@ pub unsafe extern "C" fn visit_field_interval_day_time(
         visit_field_primitive_impl(
             state,
             name_str,
-            PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalDayToSecond),
+            PrimitiveType::interval_day_time(qualifier.into()),
             nullable,
             metadata,
         )
@@ -1092,7 +1097,9 @@ mod tests {
     use std::ffi::c_void;
     use std::ptr::{NonNull, null};
 
-    use delta_kernel::schema::{DataType, IntervalYearToMonthType, MetadataValue, PrimitiveType};
+    use delta_kernel::schema::{
+        DataType, IntervalDayToSecondType, IntervalYearToMonthType, MetadataValue, PrimitiveType,
+    };
     use rstest::rstest;
 
     use super::*;
@@ -1692,6 +1699,19 @@ mod tests {
             })
         }};
 
+        (interval_day_time, $state:ident, $name:expr, $qualifier:expr, $nullable:tt, $metadata:expr) => {{
+            ok_or_panic(unsafe {
+                visit_field_interval_day_time(
+                    &mut $state,
+                    KernelStringSlice::new_unsafe($name),
+                    $nullable,
+                    $metadata,
+                    $qualifier,
+                    &TEST_ERROR_ALLOCATORS,
+                )
+            })
+        }};
+
         ($type:ident, $state:ident, $name:expr, $nullable:tt, $metadata:expr) => {{
             paste::paste! { ok_or_panic(unsafe {
                 [<visit_field_ $type>](
@@ -1880,7 +1900,11 @@ mod tests {
             "interval_year_month",
             FfiIntervalYearToMonthType::IntervalYearToMonth
         );
-        assert_field_metadata!(interval_day_time, "interval_day_time");
+        assert_field_metadata!(
+            interval_day_time,
+            "interval_day_time",
+            FfiIntervalDayToSecondType::IntervalDayToSecond
+        );
         assert_field_metadata!(void, "void");
         assert_field_metadata!(decimal, "decimal", 10, 2);
         #[cfg(feature = "geo-type-in-dev")]
@@ -1932,6 +1956,40 @@ mod tests {
         assert_eq!(
             field.data_type(),
             &DataType::Primitive(PrimitiveType::IntervalYearMonth(expected_qualifier))
+        );
+        assert!(field.is_nullable());
+    }
+
+    #[rstest]
+    #[case(FfiIntervalDayToSecondType::IntervalDay)]
+    #[case(FfiIntervalDayToSecondType::IntervalHour)]
+    #[case(FfiIntervalDayToSecondType::IntervalMinute)]
+    #[case(FfiIntervalDayToSecondType::IntervalSecond)]
+    #[case(FfiIntervalDayToSecondType::IntervalDayToHour)]
+    #[case(FfiIntervalDayToSecondType::IntervalDayToMinute)]
+    #[case(FfiIntervalDayToSecondType::IntervalDayToSecond)]
+    #[case(FfiIntervalDayToSecondType::IntervalHourToMinute)]
+    #[case(FfiIntervalDayToSecondType::IntervalHourToSecond)]
+    #[case(FfiIntervalDayToSecondType::IntervalMinuteToSecond)]
+    fn visit_field_interval_day_time_preserves_qualifier(
+        #[case] ffi_qualifier: FfiIntervalDayToSecondType,
+    ) {
+        let mut state = KernelSchemaVisitorState::default();
+        let field_id = unsafe {
+            ok_or_panic(visit_field_interval_day_time(
+                &mut state,
+                KernelStringSlice::new_unsafe("period"),
+                true, /* nullable */
+                null(),
+                ffi_qualifier,
+                &TEST_ERROR_ALLOCATORS,
+            ))
+        };
+
+        let field = unwrap_field(&mut state, field_id).unwrap();
+        assert_eq!(
+            field.data_type(),
+            &DataType::Primitive(PrimitiveType::IntervalDayTime(ffi_qualifier.into()))
         );
         assert!(field.is_nullable());
     }
@@ -2295,6 +2353,7 @@ mod tests {
             interval_day_time,
             state,
             "col_interval_day_time",
+            FfiIntervalDayToSecondType::IntervalDayToSecond,
             false,
             null()
         );

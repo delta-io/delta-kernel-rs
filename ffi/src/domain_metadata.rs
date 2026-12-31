@@ -141,9 +141,8 @@ pub unsafe extern "C" fn snapshot_row_tracking_high_water_mark_with_correlation_
 ///     enabled this is the logical name, not the physical identifier stored in the domain.
 ///   - `physical_column`: the column path as stored in the domain. Use this to correlate a
 ///     clustering column with per-file statistics, which are keyed on physical names.
-///   - `type_descriptor`: the column's data type, including decimal parameters and year-month
-///     interval qualifiers. Day-time intervals are reported by family only; their qualifier is not
-///     preserved. `FfiTypeDescriptor::NonPrimitive` reports a type that needs a schema visitor for
+///   - `type_descriptor`: the column's data type, including decimal parameters and interval
+///     qualifiers. `FfiTypeDescriptor::NonPrimitive` reports a type that needs a schema visitor for
 ///     full details.
 ///
 /// Both column paths are dotted strings with individual fields backtick-escaped when they
@@ -880,20 +879,30 @@ mod tests {
         Ok(())
     }
 
-    // Clustering descriptors preserve year-month interval qualifiers.
+    // Clustering descriptors preserve interval qualifiers.
     #[tokio::test]
-    async fn test_visit_clustering_columns_preserves_year_month_qualifiers() -> KernelResult<()> {
-        // GIVEN: The table schema and clustering domain use all supported year-month qualifiers.
+    async fn test_visit_clustering_columns_preserves_interval_qualifiers() -> KernelResult<()> {
+        // GIVEN: The table schema and clustering domain use all supported interval qualifiers.
         let storage = Arc::new(InMemory::new());
         let engine = DefaultEngineBuilder::new(storage.clone()).build();
         let engine = engine_to_handle(Arc::new(engine), TEST_ERROR_ALLOCATORS);
-        let table_root = "memory:///test_clustering_year_month_intervals/";
+        let table_root = "memory:///test_clustering_intervals/";
         let schema = json!({
             "type": "struct",
             "fields": [
                 {"name": "period_year", "type": "interval year", "nullable": true, "metadata": {}},
                 {"name": "period_month", "type": "interval month", "nullable": true, "metadata": {}},
-                {"name": "period_year_to_month", "type": "interval year to month", "nullable": true, "metadata": {}}
+                {"name": "period_year_to_month", "type": "interval year to month", "nullable": true, "metadata": {}},
+                {"name": "period_day", "type": "interval day", "nullable": true, "metadata": {}},
+                {"name": "period_hour", "type": "interval hour", "nullable": true, "metadata": {}},
+                {"name": "period_minute", "type": "interval minute", "nullable": true, "metadata": {}},
+                {"name": "period_second", "type": "interval second", "nullable": true, "metadata": {}},
+                {"name": "period_day_to_hour", "type": "interval day to hour", "nullable": true, "metadata": {}},
+                {"name": "period_day_to_minute", "type": "interval day to minute", "nullable": true, "metadata": {}},
+                {"name": "period_day_to_second", "type": "interval day to second", "nullable": true, "metadata": {}},
+                {"name": "period_hour_to_minute", "type": "interval hour to minute", "nullable": true, "metadata": {}},
+                {"name": "period_hour_to_second", "type": "interval hour to second", "nullable": true, "metadata": {}},
+                {"name": "period_minute_to_second", "type": "interval minute to second", "nullable": true, "metadata": {}}
             ]
         })
         .to_string();
@@ -901,7 +910,7 @@ mod tests {
             protocol_action(true),
             metadata_action(&schema),
             clustering_domain_action(
-                r#"{"clusteringColumns":[["period_year"],["period_month"],["period_year_to_month"]]}"#,
+                r#"{"clusteringColumns":[["period_year"],["period_month"],["period_year_to_month"],["period_day"],["period_hour"],["period_minute"],["period_second"],["period_day_to_hour"],["period_day_to_minute"],["period_day_to_second"],["period_hour_to_minute"],["period_hour_to_second"],["period_minute_to_second"]]}"#,
                 false,
             ),
         ]);
@@ -916,7 +925,7 @@ mod tests {
         let (count, columns) = unsafe { collect_clustering_columns(&snapshot, &engine) };
 
         // THEN: Each descriptor retains the qualifier declared by its schema field.
-        assert_eq!(count, Some(3));
+        assert_eq!(count, Some(13));
         assert_eq!(
             columns,
             vec![
@@ -939,6 +948,76 @@ mod tests {
                     "period_year_to_month".to_string(),
                     FfiTypeDescriptor::IntervalYearMonth {
                         qualifier: crate::FfiIntervalYearToMonthType::IntervalYearToMonth,
+                    },
+                ),
+                (
+                    "period_day".to_string(),
+                    "period_day".to_string(),
+                    FfiTypeDescriptor::IntervalDayTime {
+                        qualifier: crate::FfiIntervalDayToSecondType::IntervalDay,
+                    },
+                ),
+                (
+                    "period_hour".to_string(),
+                    "period_hour".to_string(),
+                    FfiTypeDescriptor::IntervalDayTime {
+                        qualifier: crate::FfiIntervalDayToSecondType::IntervalHour,
+                    },
+                ),
+                (
+                    "period_minute".to_string(),
+                    "period_minute".to_string(),
+                    FfiTypeDescriptor::IntervalDayTime {
+                        qualifier: crate::FfiIntervalDayToSecondType::IntervalMinute,
+                    },
+                ),
+                (
+                    "period_second".to_string(),
+                    "period_second".to_string(),
+                    FfiTypeDescriptor::IntervalDayTime {
+                        qualifier: crate::FfiIntervalDayToSecondType::IntervalSecond,
+                    },
+                ),
+                (
+                    "period_day_to_hour".to_string(),
+                    "period_day_to_hour".to_string(),
+                    FfiTypeDescriptor::IntervalDayTime {
+                        qualifier: crate::FfiIntervalDayToSecondType::IntervalDayToHour,
+                    },
+                ),
+                (
+                    "period_day_to_minute".to_string(),
+                    "period_day_to_minute".to_string(),
+                    FfiTypeDescriptor::IntervalDayTime {
+                        qualifier: crate::FfiIntervalDayToSecondType::IntervalDayToMinute,
+                    },
+                ),
+                (
+                    "period_day_to_second".to_string(),
+                    "period_day_to_second".to_string(),
+                    FfiTypeDescriptor::IntervalDayTime {
+                        qualifier: crate::FfiIntervalDayToSecondType::IntervalDayToSecond,
+                    },
+                ),
+                (
+                    "period_hour_to_minute".to_string(),
+                    "period_hour_to_minute".to_string(),
+                    FfiTypeDescriptor::IntervalDayTime {
+                        qualifier: crate::FfiIntervalDayToSecondType::IntervalHourToMinute,
+                    },
+                ),
+                (
+                    "period_hour_to_second".to_string(),
+                    "period_hour_to_second".to_string(),
+                    FfiTypeDescriptor::IntervalDayTime {
+                        qualifier: crate::FfiIntervalDayToSecondType::IntervalHourToSecond,
+                    },
+                ),
+                (
+                    "period_minute_to_second".to_string(),
+                    "period_minute_to_second".to_string(),
+                    FfiTypeDescriptor::IntervalDayTime {
+                        qualifier: crate::FfiIntervalDayToSecondType::IntervalMinuteToSecond,
                     },
                 ),
             ]

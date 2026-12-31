@@ -1,4 +1,4 @@
-use delta_kernel::schema::IntervalYearToMonthType;
+use delta_kernel::schema::{IntervalDayToSecondType, IntervalYearToMonthType};
 use delta_kernel::{KernelError, KernelResult};
 
 /// Exact year-month interval qualifier passed across the FFI boundary.
@@ -52,11 +52,75 @@ impl TryFrom<u8> for FfiIntervalYearToMonthType {
     }
 }
 
+/// Exact day-time interval qualifier passed across the FFI boundary.
+///
+/// The explicit discriminants are part of the C ABI.
+///
+/// cbindgen:prefix-with-name=true
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FfiIntervalDayToSecondType {
+    /// The interval is qualified as `INTERVAL DAY`.
+    IntervalDay = 0,
+    /// The interval is qualified as `INTERVAL HOUR`.
+    IntervalHour = 1,
+    /// The interval is qualified as `INTERVAL MINUTE`.
+    IntervalMinute = 2,
+    /// The interval is qualified as `INTERVAL SECOND`.
+    IntervalSecond = 3,
+    /// The interval is qualified as `INTERVAL DAY TO HOUR`.
+    IntervalDayToHour = 4,
+    /// The interval is qualified as `INTERVAL DAY TO MINUTE`.
+    IntervalDayToMinute = 5,
+    /// The interval is qualified as `INTERVAL DAY TO SECOND`.
+    IntervalDayToSecond = 6,
+    /// The interval is qualified as `INTERVAL HOUR TO MINUTE`.
+    IntervalHourToMinute = 7,
+    /// The interval is qualified as `INTERVAL HOUR TO SECOND`.
+    IntervalHourToSecond = 8,
+    /// The interval is qualified as `INTERVAL MINUTE TO SECOND`.
+    IntervalMinuteToSecond = 9,
+}
+
+impl From<IntervalDayToSecondType> for FfiIntervalDayToSecondType {
+    fn from(value: IntervalDayToSecondType) -> Self {
+        match value {
+            IntervalDayToSecondType::IntervalDay => Self::IntervalDay,
+            IntervalDayToSecondType::IntervalHour => Self::IntervalHour,
+            IntervalDayToSecondType::IntervalMinute => Self::IntervalMinute,
+            IntervalDayToSecondType::IntervalSecond => Self::IntervalSecond,
+            IntervalDayToSecondType::IntervalDayToHour => Self::IntervalDayToHour,
+            IntervalDayToSecondType::IntervalDayToMinute => Self::IntervalDayToMinute,
+            IntervalDayToSecondType::IntervalDayToSecond => Self::IntervalDayToSecond,
+            IntervalDayToSecondType::IntervalHourToMinute => Self::IntervalHourToMinute,
+            IntervalDayToSecondType::IntervalHourToSecond => Self::IntervalHourToSecond,
+            IntervalDayToSecondType::IntervalMinuteToSecond => Self::IntervalMinuteToSecond,
+        }
+    }
+}
+
+impl From<FfiIntervalDayToSecondType> for IntervalDayToSecondType {
+    fn from(value: FfiIntervalDayToSecondType) -> Self {
+        match value {
+            FfiIntervalDayToSecondType::IntervalDay => Self::IntervalDay,
+            FfiIntervalDayToSecondType::IntervalHour => Self::IntervalHour,
+            FfiIntervalDayToSecondType::IntervalMinute => Self::IntervalMinute,
+            FfiIntervalDayToSecondType::IntervalSecond => Self::IntervalSecond,
+            FfiIntervalDayToSecondType::IntervalDayToHour => Self::IntervalDayToHour,
+            FfiIntervalDayToSecondType::IntervalDayToMinute => Self::IntervalDayToMinute,
+            FfiIntervalDayToSecondType::IntervalDayToSecond => Self::IntervalDayToSecond,
+            FfiIntervalDayToSecondType::IntervalHourToMinute => Self::IntervalHourToMinute,
+            FfiIntervalDayToSecondType::IntervalHourToSecond => Self::IntervalHourToSecond,
+            FfiIntervalDayToSecondType::IntervalMinuteToSecond => Self::IntervalMinuteToSecond,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
 
-    use super::{FfiIntervalYearToMonthType, KernelError};
+    use super::{FfiIntervalDayToSecondType, FfiIntervalYearToMonthType, KernelError};
 
     #[rstest]
     #[case::year(FfiIntervalYearToMonthType::IntervalYear, 0)]
@@ -83,5 +147,23 @@ mod tests {
             KernelError::Schema(message)
                 if message == format!("invalid interval year-month qualifier: {value}")
         ));
+    }
+
+    #[rstest]
+    #[case(FfiIntervalDayToSecondType::IntervalDay, 0)]
+    #[case(FfiIntervalDayToSecondType::IntervalHour, 1)]
+    #[case(FfiIntervalDayToSecondType::IntervalMinute, 2)]
+    #[case(FfiIntervalDayToSecondType::IntervalSecond, 3)]
+    #[case(FfiIntervalDayToSecondType::IntervalDayToHour, 4)]
+    #[case(FfiIntervalDayToSecondType::IntervalDayToMinute, 5)]
+    #[case(FfiIntervalDayToSecondType::IntervalDayToSecond, 6)]
+    #[case(FfiIntervalDayToSecondType::IntervalHourToMinute, 7)]
+    #[case(FfiIntervalDayToSecondType::IntervalHourToSecond, 8)]
+    #[case(FfiIntervalDayToSecondType::IntervalMinuteToSecond, 9)]
+    fn day_time_qualifier_discriminants_match_c_abi(
+        #[case] qualifier: FfiIntervalDayToSecondType,
+        #[case] value: u8,
+    ) {
+        assert_eq!(qualifier as u8, value);
     }
 }

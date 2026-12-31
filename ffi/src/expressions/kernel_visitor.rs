@@ -19,8 +19,9 @@ use crate::handle::Handle;
 use crate::panic::catch_panic;
 use crate::scan::{EngineExpression, EnginePredicate};
 use crate::{
-    EngineIterator, ErrorAllocators, ExternResult, FfiIntervalYearToMonthType, FfiTypeDescriptor,
-    IntoExternResult, KernelStringSlice, ReferenceSet, TryFromStringSlice,
+    EngineIterator, ErrorAllocators, ExternResult, FfiIntervalDayToSecondType,
+    FfiIntervalYearToMonthType, FfiTypeDescriptor, IntoExternResult, KernelStringSlice,
+    ReferenceSet, TryFromStringSlice,
 };
 
 pub(crate) enum ExpressionOrPredicate {
@@ -424,13 +425,31 @@ pub unsafe extern "C" fn visit_expression_literal_interval_year_month(
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
-/// Visit an interval day-time literal (signed microsecond count).
+/// Register a day-time interval literal with its exact qualifier.
+///
+/// `value` is a signed microsecond count. The qualifier determines which units it must align to;
+/// for example, `INTERVAL DAY` values must be whole days.
+///
+/// Returns an error when the microsecond count does not match the qualifier.
+///
+/// # Safety
+///
+/// `error_allocators` must point to an initialized [`ErrorAllocators`] for this call. Its context
+/// and callbacks must remain valid for the call and support concurrency when shared.
+/// `qualifier` must be a valid [`FfiIntervalDayToSecondType`] variant; passing any other
+/// discriminant is undefined behavior.
 #[unsafe(no_mangle)]
-pub extern "C" fn visit_expression_literal_interval_day_time(
+pub unsafe extern "C" fn visit_expression_literal_interval_day_time(
     state: &mut KernelExpressionVisitorState,
     value: i64,
-) -> usize {
-    wrap_expression(state, lit(Scalar::IntervalDayTime(value.into())))
+    qualifier: FfiIntervalDayToSecondType,
+    error_allocators: *const ErrorAllocators,
+) -> ExternResult<usize> {
+    let result: KernelResult<usize> = catch_panic(|| {
+        let scalar = Scalar::interval_day_time(value, qualifier.into())?;
+        Ok(wrap_expression(state, lit(scalar)))
+    });
+    unsafe { result.into_extern_result(&*error_allocators) }
 }
 
 /// visit a binary literal expression
@@ -484,8 +503,8 @@ fn visit_expression_literal_decimal_impl(
 
 /// Visit a typed null literal expression.
 ///
-/// The `nullable_type` identifies the null's data type and carries decimal parameters and the
-/// year-month interval qualifier when needed.
+/// The `nullable_type` identifies the null's data type and carries decimal parameters and interval
+/// qualifiers when needed.
 ///
 /// Returns an error for [`FfiTypeDescriptor::NonPrimitive`] or invalid type parameters.
 /// # Safety
@@ -493,7 +512,7 @@ fn visit_expression_literal_decimal_impl(
 /// `error_allocators` must point to an initialized [`ErrorAllocators`] for this call. Its context
 /// and callbacks must remain valid for the call and support concurrency when shared.
 /// `nullable_type` must be a valid [`FfiTypeDescriptor`] value with an initialized active payload.
-/// For [`FfiTypeDescriptor::IntervalYearMonth`], its qualifier must be a valid enum discriminant.
+/// Each interval qualifier must be a valid enum discriminant.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn visit_expression_literal_null(
     state: &mut KernelExpressionVisitorState,
@@ -874,30 +893,46 @@ mod tests {
         }
     )]
     #[case(
-        DataType::Primitive(PrimitiveType::interval_day_time(
-            IntervalDayToSecondType::IntervalDay
-        )),
-        FfiTypeDescriptor::IntervalDayTime
+        DataType::Primitive(PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalDay)),
+        FfiTypeDescriptor::IntervalDayTime { qualifier: FfiIntervalDayToSecondType::IntervalDay }
     )]
     #[case(
-        DataType::Primitive(PrimitiveType::interval_day_time(
-            IntervalDayToSecondType::IntervalHour
-        )),
-        FfiTypeDescriptor::IntervalDayTime
+        DataType::Primitive(PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalHour)),
+        FfiTypeDescriptor::IntervalDayTime { qualifier: FfiIntervalDayToSecondType::IntervalHour }
     )]
     #[case(
-        DataType::Primitive(PrimitiveType::interval_day_time(
-            IntervalDayToSecondType::IntervalDayToSecond
-        )),
-        FfiTypeDescriptor::IntervalDayTime
+        DataType::Primitive(PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalMinute)),
+        FfiTypeDescriptor::IntervalDayTime { qualifier: FfiIntervalDayToSecondType::IntervalMinute }
     )]
     #[case(
-        DataType::Primitive(PrimitiveType::interval_day_time(
-            IntervalDayToSecondType::IntervalMinuteToSecond
-        )),
-        FfiTypeDescriptor::IntervalDayTime
+        DataType::Primitive(PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalSecond)),
+        FfiTypeDescriptor::IntervalDayTime { qualifier: FfiIntervalDayToSecondType::IntervalSecond }
     )]
-    fn ffi_type_descriptor_preserves_year_month_and_collapses_day_time_qualifiers(
+    #[case(
+        DataType::Primitive(PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalDayToHour)),
+        FfiTypeDescriptor::IntervalDayTime { qualifier: FfiIntervalDayToSecondType::IntervalDayToHour }
+    )]
+    #[case(
+        DataType::Primitive(PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalDayToMinute)),
+        FfiTypeDescriptor::IntervalDayTime { qualifier: FfiIntervalDayToSecondType::IntervalDayToMinute }
+    )]
+    #[case(
+        DataType::Primitive(PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalDayToSecond)),
+        FfiTypeDescriptor::IntervalDayTime { qualifier: FfiIntervalDayToSecondType::IntervalDayToSecond }
+    )]
+    #[case(
+        DataType::Primitive(PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalHourToMinute)),
+        FfiTypeDescriptor::IntervalDayTime { qualifier: FfiIntervalDayToSecondType::IntervalHourToMinute }
+    )]
+    #[case(
+        DataType::Primitive(PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalHourToSecond)),
+        FfiTypeDescriptor::IntervalDayTime { qualifier: FfiIntervalDayToSecondType::IntervalHourToSecond }
+    )]
+    #[case(
+        DataType::Primitive(PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalMinuteToSecond)),
+        FfiTypeDescriptor::IntervalDayTime { qualifier: FfiIntervalDayToSecondType::IntervalMinuteToSecond }
+    )]
+    fn ffi_type_descriptor_preserves_interval_qualifiers(
         #[case] data_type: DataType,
         #[case] type_descriptor: FfiTypeDescriptor,
     ) {
@@ -905,17 +940,13 @@ mod tests {
             FfiTypeDescriptor::from_data_type(&data_type),
             type_descriptor
         );
-        let reconstructed_type = match type_descriptor {
-            FfiTypeDescriptor::IntervalDayTime => DataType::INTERVAL_DAY_TIME,
-            _ => data_type,
-        };
-        assert_eq!(type_descriptor.to_data_type().unwrap(), reconstructed_type);
+        assert_eq!(type_descriptor.to_data_type().unwrap(), data_type);
 
         let mut state = KernelExpressionVisitorState::default();
         let id = visit_expression_literal_null_impl(&mut state, type_descriptor).unwrap();
         assert_eq!(
             unwrap_kernel_expression(&mut state, id).unwrap(),
-            null_lit(reconstructed_type)
+            null_lit(data_type)
         );
     }
 
@@ -976,6 +1007,15 @@ mod tests {
     #[case(Scalar::interval_year_month(-13, IntervalYearToMonthType::IntervalMonth).unwrap())]
     #[case(Scalar::interval_day_time(1_234_567, IntervalDayToSecondType::IntervalDayToSecond).unwrap())]
     #[case(Scalar::interval_day_time(1, IntervalDayToSecondType::IntervalDayToSecond).unwrap())]
+    #[case(Scalar::interval_day_time(86_400_000_000, IntervalDayToSecondType::IntervalDay).unwrap())]
+    #[case(Scalar::interval_day_time(3_600_000_000, IntervalDayToSecondType::IntervalHour).unwrap())]
+    #[case(Scalar::interval_day_time(60_000_000, IntervalDayToSecondType::IntervalMinute).unwrap())]
+    #[case(Scalar::interval_day_time(123_456, IntervalDayToSecondType::IntervalSecond).unwrap())]
+    #[case(Scalar::interval_day_time(90_000_000_000, IntervalDayToSecondType::IntervalDayToHour).unwrap())]
+    #[case(Scalar::interval_day_time(86_460_000_000, IntervalDayToSecondType::IntervalDayToMinute).unwrap())]
+    #[case(Scalar::interval_day_time(3_660_000_000, IntervalDayToSecondType::IntervalHourToMinute).unwrap())]
+    #[case(Scalar::interval_day_time(3_600_000_001, IntervalDayToSecondType::IntervalHourToSecond).unwrap())]
+    #[case(Scalar::interval_day_time(60_000_001, IntervalDayToSecondType::IntervalMinuteToSecond).unwrap())]
     #[case(Scalar::interval_year_month(-13, IntervalYearToMonthType::IntervalYearToMonth).unwrap())]
     #[case(Scalar::interval_year_month(i32::MIN, IntervalYearToMonthType::IntervalYearToMonth).unwrap())]
     #[case(Scalar::interval_year_month(i32::MAX, IntervalYearToMonthType::IntervalYearToMonth).unwrap())]
@@ -993,9 +1033,14 @@ mod tests {
                     &TEST_ERROR_ALLOCATORS,
                 )
             }),
-            Scalar::IntervalDayTime(ref value) => {
-                visit_expression_literal_interval_day_time(&mut state, value.micros())
-            }
+            Scalar::IntervalDayTime(ref value) => ok_or_panic(unsafe {
+                visit_expression_literal_interval_day_time(
+                    &mut state,
+                    value.micros(),
+                    FfiIntervalDayToSecondType::from(*value.ty()),
+                    &TEST_ERROR_ALLOCATORS,
+                )
+            }),
             _ => unreachable!(),
         };
         let expr = unwrap_kernel_expression(&mut state, id).unwrap();
@@ -1030,6 +1075,63 @@ mod tests {
     }
 
     #[rstest]
+    #[case::fractional_day(
+        1,
+        FfiIntervalDayToSecondType::IntervalDay,
+        FFIKernelError::InvalidIntervalError,
+        "not divisible by"
+    )]
+    #[case::fractional_hour(
+        1,
+        FfiIntervalDayToSecondType::IntervalHour,
+        FFIKernelError::InvalidIntervalError,
+        "not divisible by"
+    )]
+    #[case::fractional_minute(
+        1_000_000,
+        FfiIntervalDayToSecondType::IntervalMinute,
+        FFIKernelError::InvalidIntervalError,
+        "not divisible by"
+    )]
+    #[case::fractional_day_to_hour(
+        1,
+        FfiIntervalDayToSecondType::IntervalDayToHour,
+        FFIKernelError::InvalidIntervalError,
+        "not divisible by"
+    )]
+    #[case::fractional_day_to_minute(
+        1_000_000,
+        FfiIntervalDayToSecondType::IntervalDayToMinute,
+        FFIKernelError::InvalidIntervalError,
+        "not divisible by"
+    )]
+    #[case::fractional_hour_to_minute(
+        1_000_000,
+        FfiIntervalDayToSecondType::IntervalHourToMinute,
+        FFIKernelError::InvalidIntervalError,
+        "not divisible by"
+    )]
+    fn interval_day_time_literal_rejects_misaligned_value(
+        #[case] micros: i64,
+        #[case] qualifier: FfiIntervalDayToSecondType,
+        #[case] expected_error: FFIKernelError,
+        #[case] expected_message: &str,
+    ) {
+        let mut state = KernelExpressionVisitorState::default();
+        let result = unsafe {
+            visit_expression_literal_interval_day_time(
+                &mut state,
+                micros,
+                qualifier,
+                &TEST_ERROR_ALLOCATORS,
+            )
+        };
+
+        assert_extern_result_error_contains(result, expected_error, expected_message);
+        assert!(state.inflight_ids.is_empty());
+    }
+
+    #[rstest]
     #[case(FfiIntervalYearToMonthType::IntervalYear)]
     #[case(FfiIntervalYearToMonthType::IntervalMonth)]
     #[case(FfiIntervalYearToMonthType::IntervalYearToMonth)]
@@ -1049,6 +1151,36 @@ mod tests {
         assert_eq!(
             unwrap_kernel_expression(&mut state, id).unwrap(),
             lit(Scalar::Null(data_type))
+        );
+    }
+
+    #[rstest]
+    #[case(FfiIntervalDayToSecondType::IntervalDay)]
+    #[case(FfiIntervalDayToSecondType::IntervalHour)]
+    #[case(FfiIntervalDayToSecondType::IntervalMinute)]
+    #[case(FfiIntervalDayToSecondType::IntervalSecond)]
+    #[case(FfiIntervalDayToSecondType::IntervalDayToHour)]
+    #[case(FfiIntervalDayToSecondType::IntervalDayToMinute)]
+    #[case(FfiIntervalDayToSecondType::IntervalDayToSecond)]
+    #[case(FfiIntervalDayToSecondType::IntervalHourToMinute)]
+    #[case(FfiIntervalDayToSecondType::IntervalHourToSecond)]
+    #[case(FfiIntervalDayToSecondType::IntervalMinuteToSecond)]
+    fn public_typed_null_constructor_preserves_day_time_qualifier(
+        #[case] qualifier: FfiIntervalDayToSecondType,
+    ) {
+        let mut state = KernelExpressionVisitorState::default();
+        let id = ok_or_panic(unsafe {
+            visit_expression_literal_null(
+                &mut state,
+                FfiTypeDescriptor::IntervalDayTime { qualifier },
+                &TEST_ERROR_ALLOCATORS,
+            )
+        });
+        let data_type = DataType::Primitive(PrimitiveType::IntervalDayTime(qualifier.into()));
+
+        assert_eq!(
+            unwrap_kernel_expression(&mut state, id).unwrap(),
+            null_lit(data_type)
         );
     }
 

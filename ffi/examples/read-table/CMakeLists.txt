@@ -45,6 +45,8 @@ set(ExpectedPath "../../../tests/read-table-testing/expected-data")
 set(KernelTestPath "../../../../kernel/tests/data")
 set(IntervalYearMonthNarrowedPath
   "../../../../ffi/tests/read-table-testing/interval-year-month-narrowed/")
+set(IntervalDayTimeNarrowedPath
+  "../../../../ffi/tests/read-table-testing/interval-day-time-narrowed/")
 add_test(NAME read_and_print_all_prim COMMAND ${TestRunner} ${DatPath}/types_all_primitive_types/delta/ ${ExpectedPath}/all-prim-types.expected)
 add_test(NAME read_and_print_all_prim_cols COMMAND ${TestRunner} ${DatPath}/types_all_primitive_types/delta/ ${ExpectedPath}/all-prim-types-cols.expected -cdecimal_col,double_col)
 # The primitive-types fixture has no byte or short columns.
@@ -74,6 +76,13 @@ add_test(NAME read_interval_year_month_all_qualifiers_schema_and_scan COMMAND ${
   "${IntervalYearMonthNarrowedPath}"
   ${ExpectedPath}/interval-year-month-narrowed-schema.expected
   "-cid,year_period,month_period,year_to_month_period -s" schema-only)
+# Column selection requests every day-time qualifier through the inbound schema visitor; -s also
+# prints the snapshot and scan schemas through the outbound visitor.
+add_test(NAME read_interval_day_time_all_qualifiers_schema_and_scan COMMAND ${TestRunner}
+  "${IntervalDayTimeNarrowedPath}"
+  ${ExpectedPath}/interval-day-time-narrowed-schema.expected
+  "-cid,day_period,hour_period,minute_period,second_period,day_to_hour_period,day_to_minute_period,day_to_second_period,hour_to_minute_period,hour_to_second_period,minute_to_second_period -s"
+  schema-only)
 add_test(NAME snapshot_visit_metadata COMMAND ${TestRunner} ${KernelTestPath}/partition_cm/none/ ${ExpectedPath}/snapshot-metadata.expected -m)
 add_test(NAME commit_range_commit_files_basic_partitioned
   COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/read-table-testing/run_commit_range_commit_files_test.sh"
