@@ -991,27 +991,27 @@ impl From<&IntervalYearToMonthType> for ProtoIntervalYearMonthType {
 
 impl From<&IntervalDayToSecondType> for ProtoIntervalDayTimeType {
     fn from(qualifier: &IntervalDayToSecondType) -> Self {
-        use IntervalDayToSecondType as KernelQualifier;
-
         let kind = match qualifier {
-            KernelQualifier::IntervalDay => ProtoIntervalDayToSecondKind::IntervalDay,
-            KernelQualifier::IntervalHour => ProtoIntervalDayToSecondKind::IntervalHour,
-            KernelQualifier::IntervalMinute => ProtoIntervalDayToSecondKind::IntervalMinute,
-            KernelQualifier::IntervalSecond => ProtoIntervalDayToSecondKind::IntervalSecond,
-            KernelQualifier::IntervalDayToHour => ProtoIntervalDayToSecondKind::IntervalDayToHour,
-            KernelQualifier::IntervalDayToMinute => {
+            IntervalDayToSecondType::IntervalDay => ProtoIntervalDayToSecondKind::IntervalDay,
+            IntervalDayToSecondType::IntervalHour => ProtoIntervalDayToSecondKind::IntervalHour,
+            IntervalDayToSecondType::IntervalMinute => ProtoIntervalDayToSecondKind::IntervalMinute,
+            IntervalDayToSecondType::IntervalSecond => ProtoIntervalDayToSecondKind::IntervalSecond,
+            IntervalDayToSecondType::IntervalDayToHour => {
+                ProtoIntervalDayToSecondKind::IntervalDayToHour
+            }
+            IntervalDayToSecondType::IntervalDayToMinute => {
                 ProtoIntervalDayToSecondKind::IntervalDayToMinute
             }
-            KernelQualifier::IntervalDayToSecond => {
+            IntervalDayToSecondType::IntervalDayToSecond => {
                 ProtoIntervalDayToSecondKind::IntervalDayToSecond
             }
-            KernelQualifier::IntervalHourToMinute => {
+            IntervalDayToSecondType::IntervalHourToMinute => {
                 ProtoIntervalDayToSecondKind::IntervalHourToMinute
             }
-            KernelQualifier::IntervalHourToSecond => {
+            IntervalDayToSecondType::IntervalHourToSecond => {
                 ProtoIntervalDayToSecondKind::IntervalHourToSecond
             }
-            KernelQualifier::IntervalMinuteToSecond => {
+            IntervalDayToSecondType::IntervalMinuteToSecond => {
                 ProtoIntervalDayToSecondKind::IntervalMinuteToSecond
             }
         };

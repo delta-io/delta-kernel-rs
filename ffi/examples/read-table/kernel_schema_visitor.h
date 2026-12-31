@@ -133,7 +133,7 @@ uintptr_t visit_schema_item(SchemaItem* item, KernelSchemaVisitorState *state, C
       name,
       item->is_nullable,
       &metadata,
-      (uint8_t)day_time_qualifier,
+      day_time_qualifier,
       &error_allocators);
 #ifdef DEFINE_GEO_TYPE_IN_DEV
   } else if (strncmp(item->type, "geometry", 8) == 0) {

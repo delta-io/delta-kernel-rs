@@ -1007,6 +1007,15 @@ mod tests {
     #[case(Scalar::interval_year_month(-13, IntervalYearToMonthType::IntervalMonth).unwrap())]
     #[case(Scalar::interval_day_time(1_234_567, IntervalDayToSecondType::IntervalDayToSecond).unwrap())]
     #[case(Scalar::interval_day_time(1, IntervalDayToSecondType::IntervalDayToSecond).unwrap())]
+    #[case(Scalar::interval_day_time(86_400_000_000, IntervalDayToSecondType::IntervalDay).unwrap())]
+    #[case(Scalar::interval_day_time(3_600_000_000, IntervalDayToSecondType::IntervalHour).unwrap())]
+    #[case(Scalar::interval_day_time(60_000_000, IntervalDayToSecondType::IntervalMinute).unwrap())]
+    #[case(Scalar::interval_day_time(123_456, IntervalDayToSecondType::IntervalSecond).unwrap())]
+    #[case(Scalar::interval_day_time(90_000_000_000, IntervalDayToSecondType::IntervalDayToHour).unwrap())]
+    #[case(Scalar::interval_day_time(86_460_000_000, IntervalDayToSecondType::IntervalDayToMinute).unwrap())]
+    #[case(Scalar::interval_day_time(3_660_000_000, IntervalDayToSecondType::IntervalHourToMinute).unwrap())]
+    #[case(Scalar::interval_day_time(3_600_000_001, IntervalDayToSecondType::IntervalHourToSecond).unwrap())]
+    #[case(Scalar::interval_day_time(60_000_001, IntervalDayToSecondType::IntervalMinuteToSecond).unwrap())]
     #[case(Scalar::interval_year_month(-13, IntervalYearToMonthType::IntervalYearToMonth).unwrap())]
     #[case(Scalar::interval_year_month(i32::MIN, IntervalYearToMonthType::IntervalYearToMonth).unwrap())]
     #[case(Scalar::interval_year_month(i32::MAX, IntervalYearToMonthType::IntervalYearToMonth).unwrap())]
@@ -1141,7 +1150,7 @@ mod tests {
 
         assert_eq!(
             unwrap_kernel_expression(&mut state, id).unwrap(),
-            lit(Scalar::Null(data_type))
+            null_lit(data_type)
         );
     }
 

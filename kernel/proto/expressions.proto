@@ -122,7 +122,7 @@ message StructData {
 message Scalar {
   reserved 18;
   reserved "interval_year_month";
-  // Retired generic day-time payload; new plans preserve the interval qualifier.
+  // Reserved to prevent reuse of the unqualified day-time encoding.
   reserved 19;
   reserved "interval_day_time";
 

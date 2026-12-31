@@ -14,7 +14,7 @@ option java_package = "io.delta.kernel.proto.schema";
 enum SimplePrimitiveType {
   reserved 14;
   reserved "SIMPLE_PRIMITIVE_TYPE_INTERVAL_YEAR_MONTH";
-  // Retired generic day-time tag; new plans preserve the interval qualifier.
+  // Reserved to prevent reuse of the unqualified day-time encoding.
   reserved 15;
   reserved "SIMPLE_PRIMITIVE_TYPE_INTERVAL_DAY_TIME";
 

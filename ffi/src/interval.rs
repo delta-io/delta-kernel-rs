@@ -116,28 +116,6 @@ impl From<FfiIntervalDayToSecondType> for IntervalDayToSecondType {
     }
 }
 
-impl TryFrom<u8> for FfiIntervalDayToSecondType {
-    type Error = KernelError;
-
-    fn try_from(value: u8) -> KernelResult<Self> {
-        match value {
-            0 => Ok(Self::IntervalDay),
-            1 => Ok(Self::IntervalHour),
-            2 => Ok(Self::IntervalMinute),
-            3 => Ok(Self::IntervalSecond),
-            4 => Ok(Self::IntervalDayToHour),
-            5 => Ok(Self::IntervalDayToMinute),
-            6 => Ok(Self::IntervalDayToSecond),
-            7 => Ok(Self::IntervalHourToMinute),
-            8 => Ok(Self::IntervalHourToSecond),
-            9 => Ok(Self::IntervalMinuteToSecond),
-            other => Err(KernelError::schema(format!(
-                "invalid interval day-time qualifier: {other}"
-            ))),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -182,26 +160,10 @@ mod tests {
     #[case(FfiIntervalDayToSecondType::IntervalHourToMinute, 7)]
     #[case(FfiIntervalDayToSecondType::IntervalHourToSecond, 8)]
     #[case(FfiIntervalDayToSecondType::IntervalMinuteToSecond, 9)]
-    fn day_time_qualifier_discriminants_round_trip(
+    fn day_time_qualifier_discriminants_match_c_abi(
         #[case] qualifier: FfiIntervalDayToSecondType,
         #[case] value: u8,
     ) {
         assert_eq!(qualifier as u8, value);
-        assert_eq!(
-            FfiIntervalDayToSecondType::try_from(value).unwrap(),
-            qualifier
-        );
-    }
-
-    #[rstest]
-    #[case(10)]
-    #[case(u8::MAX)]
-    fn rejects_unknown_day_time_qualifier_discriminant(#[case] value: u8) {
-        let error = FfiIntervalDayToSecondType::try_from(value).unwrap_err();
-        assert!(matches!(
-            error,
-            KernelError::Schema(message)
-                if message == format!("invalid interval day-time qualifier: {value}")
-        ));
     }
 }
