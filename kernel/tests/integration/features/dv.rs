@@ -11,11 +11,14 @@ use delta_kernel::arrow::array::{BooleanArray, Int64Array, StructArray};
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
-use delta_kernel::object_store::ObjectStoreExt as _;
+use delta_kernel::object_store::{ObjectStore, ObjectStoreExt as _};
 use delta_kernel::scan::StatsOptions;
 use delta_kernel::schema::schema_ref;
+use delta_kernel::snapshot::SnapshotRef;
 use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
-use delta_kernel::{EngineData, KernelError, KernelResult, Result, ResultIterator, Snapshot};
+use delta_kernel::{
+    Engine, EngineData, KernelError, KernelResult, Result, ResultIterator, Snapshot,
+};
 use itertools::Itertools;
 use rstest::rstest;
 use tempfile::tempdir;
@@ -342,6 +345,154 @@ async fn test_write_deletion_vectors_end_to_end(
     // Verify the correct rows remain using helper
     verify_sorted_scan_results(batches, expected_ids, &expected_values)?;
 
+    Ok(())
+}
+
+/// Commits a DV update that gives each `(path, deleted row indexes)` file a new deletion vector,
+/// starting from `snapshot`, and returns the post-commit snapshot.
+async fn commit_deletion_vectors(
+    store: &Arc<dyn ObjectStore>,
+    engine: &dyn Engine,
+    snapshot: &SnapshotRef,
+    deletions: &[(&str, &[u64])],
+) -> delta_kernel::Result<SnapshotRef> {
+    let mut txn = snapshot
+        .clone()
+        .update_table(UpdateTableOperation::Delete, "test engine", true)
+        .build(engine)?;
+    let write_context = txn.write_state()?.write_context_builder().build()?;
+    let mut dv_map = HashMap::new();
+    for (path, rows) in deletions {
+        let mut dv = KernelDeletionVector::new();
+        dv.add_deleted_row_indexes(rows.iter().copied());
+        let descriptor = write_deletion_vector_to_store(store, &write_context, dv, "").await?;
+        dv_map.insert(path.to_string(), descriptor);
+    }
+    txn.stage_deletion_vector_updates(
+        dv_map,
+        get_scan_files(snapshot.clone(), engine)?
+            .into_iter()
+            .map(Ok),
+    )?;
+    Ok(txn
+        .commit(engine, &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot())
+}
+
+/// The `(numDeletionVectorsOpt, numDeletedRecordsOpt)` totals of the snapshot's CRC.
+fn deletion_vector_totals(snapshot: &SnapshotRef) -> (Option<i64>, Option<i64>) {
+    let crc = snapshot
+        .crc_at_version()
+        .expect("snapshot should hold a CRC");
+    (crc.num_deletion_vectors(), crc.num_deleted_records())
+}
+
+/// Asserts that the snapshot CRC's deleted-record histogram starts with `bins` and is zero in the
+/// remaining bins.
+fn assert_deleted_record_bins(snapshot: &SnapshotRef, bins: &[i64]) {
+    let mut expected = vec![0; 10];
+    expected[..bins.len()].copy_from_slice(bins);
+    let histogram = snapshot
+        .crc_at_version()
+        .expect("snapshot should hold a CRC")
+        .deleted_record_counts_histogram()
+        .expect("CRC should hold a deleted-record histogram");
+    assert_eq!(histogram.deleted_record_counts(), expected);
+}
+
+#[tokio::test]
+async fn test_crc_tracks_deletion_vector_totals_across_commits() -> delta_kernel::Result<()> {
+    // GIVEN: a DV-enabled table with two 10-row files and a v1 CRC resolved from table state.
+    let schema = schema_ref! { nullable "id": INTEGER };
+    let temp_dir = tempdir().map_err(KernelError::from)?;
+    let base_url = url::Url::from_directory_path(temp_dir.path()).unwrap();
+    let (store, engine, table_url) = engine_store_setup("test_table", Some(&base_url));
+    create_table(
+        store.clone(),
+        table_url.clone(),
+        schema,
+        &[],
+        true,
+        vec!["deletionVectors"],
+        vec!["deletionVectors"],
+    )
+    .await?;
+    let data = generate_batch(vec![(
+        "id",
+        (0..10).collect::<Vec<i32>>().into_arrow_array(),
+    )])
+    .map_err(KernelError::from)?;
+    let (path_1, len_1) = write_parquet_file(&store, &table_url, "1", &data).await?;
+    let (path_2, len_2) = write_parquet_file(&store, &table_url, "2", &data).await?;
+    let new_files = |txn: &delta_kernel::transaction::Transaction, files: &[(&str, usize)]| {
+        create_add_files_metadata(
+            txn.add_files_schema(),
+            files
+                .iter()
+                .map(|(path, len)| (*path, *len as i64, 1_000_000, Some(10)))
+                .collect(),
+        )
+    };
+    let mut txn = Snapshot::builder_for(table_url.clone())
+        .build(&engine)?
+        .update_table(UpdateTableOperation::Write, "test engine", true)
+        .build(&engine)?;
+    txn.stage_file_additions(new_files(&txn, &[(&path_1, len_1), (&path_2, len_2)])?);
+    let (_, snapshot) = txn
+        .commit(&engine, &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot()
+        .write_checksum(&engine)?;
+    assert_eq!(deletion_vector_totals(&snapshot), (Some(0), Some(0)));
+    assert_deleted_record_bins(&snapshot, &[2]);
+
+    // WHEN: v2 deletes 9 rows of file 1.
+    let rows: Vec<u64> = (0..9).collect();
+    let snapshot = commit_deletion_vectors(&store, &engine, &snapshot, &[(&path_1, &rows)]).await?;
+    // THEN: the post-commit CRC counts file 1's DV, which moves file 1 from bin 0 to bin 1.
+    assert_eq!(deletion_vector_totals(&snapshot), (Some(1), Some(9)));
+    assert_deleted_record_bins(&snapshot, &[1, 1]);
+
+    // WHEN: v3 replaces file 1's DV with a 10-row DV and gives file 2 a 2-row DV.
+    let all_rows: Vec<u64> = (0..10).collect();
+    let snapshot = commit_deletion_vectors(
+        &store,
+        &engine,
+        &snapshot,
+        &[(&path_1, &all_rows), (&path_2, &[2, 5])],
+    )
+    .await?;
+    // THEN: the replaced DV is subtracted before the new one is added, so file 1 moves from bin 1
+    // to bin 2 and file 2 from bin 0 to bin 1.
+    assert_eq!(deletion_vector_totals(&snapshot), (Some(2), Some(12)));
+    assert_deleted_record_bins(&snapshot, &[0, 1, 1]);
+
+    // WHEN: v4 adds a file without a DV.
+    let (path_3, len_3) = write_parquet_file(&store, &table_url, "3", &data).await?;
+    let mut txn = snapshot
+        .update_table(UpdateTableOperation::Write, "test engine", true)
+        .build(&engine)?;
+    txn.stage_file_additions(new_files(&txn, &[(&path_3, len_3)])?);
+    let snapshot = txn
+        .commit(&engine, &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot();
+    // THEN: the totals are unchanged and the new file counts in bin 0.
+    assert_eq!(deletion_vector_totals(&snapshot), (Some(2), Some(12)));
+    assert_deleted_record_bins(&snapshot, &[1, 1, 1]);
+
+    // WHEN: v5 removes every file.
+    let mut txn = snapshot
+        .clone()
+        .update_table(UpdateTableOperation::Delete, "test engine", true)
+        .build(&engine)?;
+    for scan_files in get_scan_files(snapshot, &engine)? {
+        txn.stage_file_removals(scan_files);
+    }
+    let snapshot = txn
+        .commit(&engine, &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot();
+    // THEN: the removed files' DVs are subtracted, leaving known zeros.
+    assert_eq!(deletion_vector_totals(&snapshot), (Some(0), Some(0)));
+    assert_deleted_record_bins(&snapshot, &[]);
     Ok(())
 }
 

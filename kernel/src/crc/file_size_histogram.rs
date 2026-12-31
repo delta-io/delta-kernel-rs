@@ -177,19 +177,11 @@ impl FileSizeHistogram {
         }
     }
 
-    /// Returns the bin index for the given file size via binary search.
-    ///
-    /// The bin index is the largest `i` such that `sorted_bin_boundaries[i] <= file_size`.
-    /// Files larger than the maximum boundary are placed in the last bin.
+    /// Returns the bin index for the given file size. Files larger than the maximum boundary are
+    /// placed in the last bin.
     fn get_bin_index(&self, file_size: i64) -> usize {
         debug_assert!(file_size >= 0);
-        match self.sorted_bin_boundaries.binary_search(&file_size) {
-            Ok(idx) => idx,
-            // binary_search returns Err(insertion_point) where insertion_point is where the
-            // value would be inserted. We want the bin before that. Since boundaries[0] = 0
-            // and file_size >= 0, insertion_point >= 1, so subtraction is safe.
-            Err(insertion_point) => insertion_point - 1,
-        }
+        bin_index(&self.sorted_bin_boundaries, file_size)
     }
 
     /// Adds a file of the given size to the histogram, incrementing the appropriate bin's
@@ -300,6 +292,14 @@ impl FileSizeHistogram {
         }
         Ok(self)
     }
+}
+
+/// The largest `i` with `sorted_bin_boundaries[i] <= value`, or 0 when `value` is below every
+/// boundary.
+pub(crate) fn bin_index(sorted_bin_boundaries: &[i64], value: i64) -> usize {
+    sorted_bin_boundaries
+        .partition_point(|lower| *lower <= value)
+        .saturating_sub(1)
 }
 
 #[cfg(test)]
