@@ -70,7 +70,7 @@ uintptr_t convert_engine_to_kernel_literal(
     case IntervalDayTime: {
       struct IntervalDayTime* value = &lit->value.interval_day_time;
       ExternResultusize result = visit_expression_literal_interval_day_time(
-          state, value->micros, (uint8_t)value->qualifier, &error_allocators);
+          state, value->micros, value->qualifier, &error_allocators);
       if (result.tag == Errusize) {
         print_error("visit_expression_literal_interval_day_time failed", (Error*)result.err);
         free_error((Error*)result.err);

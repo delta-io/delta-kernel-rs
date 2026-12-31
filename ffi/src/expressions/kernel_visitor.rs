@@ -428,24 +428,24 @@ pub unsafe extern "C" fn visit_expression_literal_interval_year_month(
 /// Register a day-time interval literal with its exact qualifier.
 ///
 /// `value` is a signed microsecond count. The qualifier determines which units it must align to;
-/// for example, `INTERVAL DAY` values must be whole days. `qualifier` is an
-/// [`FfiIntervalDayToSecondType`] discriminant encoded as `u8`.
+/// for example, `INTERVAL DAY` values must be whole days.
 ///
-/// Returns an error for an unknown qualifier or a microsecond count that does not match it.
+/// Returns an error when the microsecond count does not match the qualifier.
 ///
 /// # Safety
 ///
 /// `error_allocators` must point to an initialized [`ErrorAllocators`] for this call. Its context
 /// and callbacks must remain valid for the call and support concurrency when shared.
+/// `qualifier` must be a valid [`FfiIntervalDayToSecondType`] variant; passing any other
+/// discriminant is undefined behavior.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn visit_expression_literal_interval_day_time(
     state: &mut KernelExpressionVisitorState,
     value: i64,
-    qualifier: u8,
+    qualifier: FfiIntervalDayToSecondType,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
     let result: KernelResult<usize> = catch_panic(|| {
-        let qualifier = FfiIntervalDayToSecondType::try_from(qualifier)?;
         let scalar = Scalar::interval_day_time(value, qualifier.into())?;
         Ok(wrap_expression(state, lit(scalar)))
     });
@@ -1028,7 +1028,7 @@ mod tests {
                 visit_expression_literal_interval_day_time(
                     &mut state,
                     value.micros(),
-                    FfiIntervalDayToSecondType::from(*value.ty()) as u8,
+                    FfiIntervalDayToSecondType::from(*value.ty()),
                     &TEST_ERROR_ALLOCATORS,
                 )
             }),
@@ -1066,21 +1066,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case::unknown_qualifier(
-        1,
-        10,
-        FFIKernelError::SchemaError,
-        "invalid interval day-time qualifier"
-    )]
     #[case::fractional_day(
         1,
-        FfiIntervalDayToSecondType::IntervalDay as u8,
+        FfiIntervalDayToSecondType::IntervalDay,
         FFIKernelError::InvalidIntervalError,
         "not divisible by"
     )]
-    fn interval_day_time_literal_rejects_invalid_qualifier_or_value(
+    fn interval_day_time_literal_rejects_misaligned_value(
         #[case] micros: i64,
-        #[case] qualifier: u8,
+        #[case] qualifier: FfiIntervalDayToSecondType,
         #[case] expected_error: FFIKernelError,
         #[case] expected_message: &str,
     ) {

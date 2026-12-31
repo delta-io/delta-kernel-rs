@@ -54,8 +54,7 @@ impl TryFrom<u8> for FfiIntervalYearToMonthType {
 
 /// Exact day-time interval qualifier passed across the FFI boundary.
 ///
-/// Values sent by the kernel use this C-compatible enum. Inputs accepted as raw `u8` values use
-/// the same discriminants, from `0` for `IntervalDay` through `9` for `IntervalMinuteToSecond`.
+/// The explicit discriminants are part of the C ABI.
 ///
 /// cbindgen:prefix-with-name=true
 #[repr(C)]

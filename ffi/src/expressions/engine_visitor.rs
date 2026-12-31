@@ -31,7 +31,7 @@ type VisitIntervalYearMonthFn = extern "C" fn(
 type VisitIntervalDayTimeFn = extern "C" fn(
     data: *mut c_void,
     sibling_list_id: usize,
-    micros: i64,
+    value: i64,
     qualifier: FfiIntervalDayToSecondType,
 );
 type VisitUnaryFn = extern "C" fn(data: *mut c_void, sibling_list_id: usize, child_list_id: usize);
