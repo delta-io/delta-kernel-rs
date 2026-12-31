@@ -177,8 +177,10 @@ reuses `ScanMetadataArrowResult` with null `transforms`.
 
 Rust builders are aliases for `TransactionBuilder<CreateTable>` and
 `TransactionBuilder<UpdateTable>`, both using the default `Imperative` execution mode.
-With `declarative-plans`, `update_table_txn_builder_build_declarative` consumes the shared
-update builder and returns a distinct handle. See [declarative.rs](../src/transaction/declarative.rs).
+With `declarative-plans`, the [declarative builders](../src/transaction/declarative.rs) consume
+the shared update builder and return a distinct transaction handle.
+`update_table_txn_builder_build_declarative_with_committer` also consumes a committer, such as
+the [connector callback](../src/committer.rs) that resolves IDs in the commit executor's store.
 Keep the builders' concrete opaque FFI descriptors and explicit
 `create_table_txn_builder_*` / `update_table_txn_builder_*` exports. Shared Rust setters do not imply
 a universal C handle; custom setters are exposed only for their applicable builder descriptor.

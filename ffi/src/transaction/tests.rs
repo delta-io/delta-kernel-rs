@@ -444,17 +444,28 @@ fn stage_file(
     path: &str,
 ) -> KernelResult<Handle<ExclusiveDeclarativeUpdateTableTransaction>> {
     let mut txn = declarative_update(url.as_str(), engine);
-    let schema = add_relation_schema(&txn, engine);
+    stage_single_file(&mut txn, engine, executor, path)?;
+    Ok(txn)
+}
+
+#[cfg(feature = "declarative-plans")]
+fn stage_single_file(
+    txn: &mut Handle<ExclusiveDeclarativeUpdateTableTransaction>,
+    engine: &Handle<SharedExternEngine>,
+    executor: &SyncPlanExecutor,
+    path: &str,
+) -> KernelResult<()> {
+    let schema = add_relation_schema(txn, engine);
     let batch = test_utils::create_add_files_metadata(&schema, vec![(path, 1, 1, Some(1))])?
         .try_into_record_batch()?;
     let relation = executor.create_ref(path, schema, batch)?;
     assert!(ok_or_panic(stage_adds(
-        &mut txn,
+        txn,
         ffi_str(relation.id()),
         relation.schema(),
         engine,
     )));
-    Ok(txn)
+    Ok(())
 }
 
 #[cfg(feature = "declarative-plans")]
@@ -1901,6 +1912,13 @@ async fn read_commit_actions(
 ) -> Vec<serde_json::Value> {
     let path = format!("_delta_log/{version:020}.json");
     let commit_url = table_url.join(&path).unwrap();
+    read_commit_actions_at(store, &commit_url).await
+}
+
+async fn read_commit_actions_at(
+    store: &DynObjectStore,
+    commit_url: &Url,
+) -> Vec<serde_json::Value> {
     let data = store
         .get(&Path::from_url_path(commit_url.path()).unwrap())
         .await
@@ -5963,5 +5981,494 @@ mod column_default_ack_gate {
         unsafe { free_write_context(write_context) };
         unsafe { free_update_table_txn(txn) };
         unsafe { free_engine(engine) };
+    }
+}
+
+#[cfg(feature = "declarative-plans")]
+mod declarative_committer {
+    use std::ptr::NonNull;
+    use std::sync::Weak;
+
+    use delta_kernel::actions::DomainMetadata;
+    use delta_kernel::committer::write_commit_json_declarative;
+    use delta_kernel::plans::RelationRef;
+    use delta_kernel::plans::proto::schema as proto_schema;
+    use delta_kernel::{Operation, PlanBuilder, PlanResult};
+    use prost::Message;
+
+    use super::*;
+    use crate::committer::{
+        FfiCommitMetadata, FfiCommitRelations, FfiCommitResult, FfiCommitType, free_committer,
+        get_declarative_callback_committer,
+    };
+    use crate::error::EngineExecError;
+    use crate::{
+        ExclusiveRustString, allocate_kernel_string, get_snapshot_builder, snapshot_builder_build,
+        snapshot_builder_with_max_catalog_version,
+    };
+
+    fn owned_string(value: &str) -> Handle<ExclusiveRustString> {
+        // SAFETY: the string and allocators outlive this call. The callback transfers the handle.
+        ok_or_panic(unsafe { allocate_kernel_string(ffi_str(value), &TEST_ERROR_ALLOCATORS) })
+    }
+
+    #[derive(Clone, Copy)]
+    enum Rejection {
+        Conflict,
+        Failure,
+    }
+
+    #[derive(Default)]
+    struct Connector {
+        calls: usize,
+        rejection: Option<Rejection>,
+        rows_read: Vec<usize>,
+        staged_path: Option<Url>,
+        executor: Weak<SyncPlanExecutor>,
+        committed: Option<delta_kernel::FileMeta>,
+        in_commit_timestamp: i64,
+        domains: Vec<DomainMetadata>,
+        table_id: Option<String>,
+        new_schema: Option<String>,
+        catalog: bool,
+    }
+
+    impl Connector {
+        // SAFETY: keep this connector in place until the handle and any consuming transaction drop.
+        unsafe fn committer(&mut self, catalog: bool) -> Handle<MutableCommitter> {
+            unsafe {
+                get_declarative_callback_committer(
+                    Some(NonNull::from(self).cast()),
+                    catalog,
+                    write_actions,
+                )
+            }
+        }
+
+        fn read_metadata(&mut self, metadata: &FfiCommitMetadata) -> KernelResult<Url> {
+            let protocol = unsafe { metadata.read_protocol.as_ref() }
+                .ok_or_else(|| KernelError::missing_data("read protocol"))?;
+            let table = unsafe { metadata.read_metadata.as_ref() }
+                .ok_or_else(|| KernelError::missing_data("read metadata"))?;
+            let protocol = unsafe { protocol.try_to_kernel() }?;
+            let table = unsafe { table.try_to_kernel() }?;
+            let domains = unsafe { metadata.domain_metadata_changes.try_as_slice() }?;
+            self.table_id = Some(table.id().to_owned());
+            self.in_commit_timestamp = metadata.in_commit_timestamp;
+            self.new_schema = unsafe { metadata.new_metadata.as_ref() }
+                .map(|new| unsafe { new.schema_string.try_to_string() })
+                .transpose()?;
+            self.domains = domains
+                .iter()
+                .map(|domain| unsafe { domain.try_to_kernel() })
+                .collect::<KernelResult<_>>()?;
+            self.catalog = match metadata.commit_type {
+                FfiCommitType::CatalogManagedWrite => true,
+                FfiCommitType::PathBasedWrite => false,
+                _ => return Err(KernelError::generic("expected an update transaction")),
+            };
+            if metadata.version != 1
+                || !matches!(metadata.max_published_version, OptionalValue::Some(0))
+                || !metadata.new_protocol.is_null()
+                || serde_json::from_str::<StructType>(table.schema_string())?.contains("added")
+                || protocol.min_writer_version() != 7
+            {
+                return Err(KernelError::generic("unexpected commit metadata"));
+            }
+
+            let path = if self.catalog {
+                &metadata.staged_commit_path
+            } else {
+                &metadata.published_commit_path
+            };
+            Ok(Url::parse(&unsafe { path.try_to_string() }?)?)
+        }
+
+        fn commit(
+            &mut self,
+            actions: &FfiCommitRelations,
+            metadata: &FfiCommitMetadata,
+        ) -> KernelResult<FfiCommitResult> {
+            self.calls += 1;
+            let url = self.read_metadata(metadata)?;
+            let ids = unsafe { actions.ids.try_to_strings() }?;
+            let bytes = unsafe { actions.schema_proto.try_as_slice() }?;
+            let proto =
+                proto_schema::StructType::decode(bytes).map_err(KernelError::generic_err)?;
+            let schema = Arc::new(StructType::try_from(proto)?);
+            let relations = ids
+                .into_iter()
+                .map(|id| RelationRef::new(id, schema.clone()));
+
+            let executor = self
+                .executor
+                .upgrade()
+                .ok_or_else(|| KernelError::missing_data("commit executor"))?;
+            if let Some(rejection) = self.rejection {
+                for relation in relations {
+                    let query = PlanBuilder::relation_source(relation).build()?;
+                    let batches = executor.execute_plan(query)?.into_data()?;
+                    let mut rows = 0;
+                    for batch in batches {
+                        rows += batch?.len();
+                    }
+                    self.rows_read.push(rows);
+                }
+                self.staged_path = Some(url);
+                return Ok(match rejection {
+                    Rejection::Conflict => FfiCommitResult::Conflict {
+                        version: metadata.version,
+                    },
+                    Rejection::Failure => FfiCommitResult::Failed(EngineExecError {
+                        etype: FFIKernelError::CatalogError,
+                        message: owned_string("catalog unavailable"),
+                    }),
+                });
+            }
+
+            let file = write_commit_json_declarative(executor.as_ref(), relations, url)?;
+            let result = FfiCommitResult::Committed {
+                location: owned_string(file.location.as_str()),
+                last_modified: file.last_modified,
+                size: file.size,
+            };
+            // The in-memory catalog ratifies the staged file by recording its exact metadata.
+            self.committed = Some(file);
+            Ok(result)
+        }
+    }
+
+    unsafe extern "C" fn write_actions(
+        context: NullableCvoid,
+        actions: *const FfiCommitRelations,
+        metadata: *const FfiCommitMetadata,
+        out: *mut FfiCommitResult,
+    ) {
+        let connector = unsafe { context.unwrap().cast::<Connector>().as_mut() };
+        let result = connector
+            .commit(unsafe { &*actions }, unsafe { &*metadata })
+            .unwrap_or_else(|error| {
+                FfiCommitResult::Failed(EngineExecError {
+                    etype: FFIKernelError::GenericError,
+                    message: owned_string(&error.to_string()),
+                })
+            });
+        unsafe { out.write(result) };
+    }
+
+    async fn connector_table(catalog: bool) -> KernelResult<(Url, Arc<DynObjectStore>)> {
+        let (store, _, location) = test_utils::engine_store_setup("connector", None);
+        let mut writer_features = vec!["domainMetadata"];
+        let mut reader_features = vec![];
+        if catalog {
+            reader_features.extend(["catalogManaged", "vacuumProtocolCheck"]);
+            writer_features.extend(["inCommitTimestamp", "catalogManaged", "vacuumProtocolCheck"]);
+        }
+        let url = test_utils::create_table(
+            store.clone(),
+            location,
+            schema_ref! { nullable "id": INTEGER },
+            &[],
+            /* use_37_protocol */ true,
+            reader_features,
+            writer_features,
+        )
+        .await?;
+        Ok((url, store))
+    }
+
+    fn commit_with_connector(
+        connector: &mut Connector,
+        url: &Url,
+        store: Arc<DynObjectStore>,
+        catalog: bool,
+        add_column: bool,
+    ) -> KernelResult<ExternResult<Handle<ExclusiveCommittedTransaction>>> {
+        let engine = engine_handle_for_store(store.clone());
+        let executor = Arc::new(SyncPlanExecutor::new(Some(store)));
+        connector.executor = Arc::downgrade(&executor);
+        let mut txn = unsafe {
+            let mut builder = ok_or_panic(get_snapshot_builder(
+                ffi_str(url.as_str()),
+                engine.shallow_copy(),
+            ));
+            if catalog {
+                builder = snapshot_builder_with_max_catalog_version(builder, 0);
+            }
+            let snapshot = ok_or_panic(snapshot_builder_build(builder));
+            let mut builder = ok_or_panic(new_update_table_txn_builder(
+                snapshot.shallow_copy(),
+                KernelUpdateTableOperation::Write,
+                ffi_str("test"),
+                /* data_change */ true,
+                engine.shallow_copy(),
+            ));
+            free_snapshot(snapshot);
+            if add_column {
+                let fields = vec![StructField::nullable("added", DataType::LONG)];
+                let field = EngineSchema {
+                    schema: std::ptr::from_ref(&fields).cast_mut().cast(),
+                    visitor: visit_test_schema,
+                };
+                builder = ok_or_panic(update_table_txn_builder_add_column(
+                    builder,
+                    &field,
+                    engine.shallow_copy(),
+                ));
+            }
+            ok_or_panic(update_table_txn_builder_build_declarative_with_committer(
+                builder,
+                engine.shallow_copy(),
+                connector.committer(catalog),
+            ))
+        };
+
+        stage_single_file(&mut txn, &engine, &executor, "data.parquet")?;
+        unsafe {
+            let txn = ok_or_panic(declarative_update_table_txn_with_domain_metadata(
+                txn,
+                ffi_str("test.domain"),
+                ffi_str("{}"),
+                engine.shallow_copy(),
+            ));
+            let txn = ok_or_panic(declarative_update_table_txn_with_transaction_id(
+                txn,
+                ffi_str("app"),
+                7,
+                engine.shallow_copy(),
+            ));
+            let result = commit_declarative(txn, &engine, executor);
+            free_engine(engine);
+            Ok(result)
+        }
+    }
+
+    async fn assert_file_absent(store: &DynObjectStore, url: &Url) {
+        assert!(
+            matches!(
+                store.head(&Path::from_url_path(url.path()).unwrap()).await,
+                Err(delta_kernel::object_store::Error::NotFound { .. })
+            ),
+            "unexpected file at {url}"
+        );
+    }
+
+    #[rstest]
+    #[case::published(false, false)]
+    #[case::staged_schema_change(true, true)]
+    #[tokio::test]
+    async fn connector_commits_retained_actions(
+        #[case] catalog: bool,
+        #[case] add_column: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: a version-zero table and a connector sharing the transaction's relation store.
+        let (url, store) = connector_table(catalog).await?;
+        let mut connector = Connector::default();
+
+        // WHEN: the connector resolves the action relations and writes the requested version.
+        let result =
+            commit_with_connector(&mut connector, &url, store.clone(), catalog, add_column)?;
+        let committed = ok_or_panic(result);
+        let OptionalValue::Some(snapshot) =
+            (unsafe { committed_transaction_post_commit_snapshot(&committed) })
+        else {
+            panic!("expected a post-commit snapshot");
+        };
+        assert_eq!(unsafe { version_and_free(committed) }, 1);
+
+        // THEN: the snapshot still identifies the connector's file after freeing the transaction.
+        assert_eq!(connector.calls, 1);
+        assert_eq!(connector.catalog, catalog);
+        assert_eq!(connector.table_id.as_deref(), Some("test_id"));
+        assert_eq!(
+            connector.domains,
+            [DomainMetadata::new("test.domain".into(), "{}".into())]
+        );
+        let file = connector.committed.unwrap();
+        let snapshot = unsafe { snapshot.into_inner() };
+        let files = &snapshot.log_segment().listed;
+        assert_eq!(files.latest_commit_file.as_ref().unwrap().location, file);
+        assert_eq!(
+            files.max_published_version,
+            Some(if catalog { 0 } else { 1 })
+        );
+        let published = url.join("_delta_log/00000000000000000001.json")?;
+        let rows = read_commit_actions_at(store.as_ref(), &file.location).await;
+        assert!(rows[0].get("commitInfo").is_some());
+        if catalog {
+            assert!(file.location.path().contains("/_staged_commits/"));
+            assert_file_absent(store.as_ref(), &published).await;
+            assert_eq!(
+                rows[0]["commitInfo"]["inCommitTimestamp"],
+                connector.in_commit_timestamp
+            );
+        } else {
+            assert_eq!(file.location, published);
+        }
+        if add_column {
+            let schema = connector.new_schema.unwrap();
+            assert_eq!(commit_action(&rows, "metaData")["schemaString"], schema);
+            assert!(serde_json::from_str::<StructType>(&schema)?.contains("added"));
+        } else {
+            assert!(connector.new_schema.is_none());
+        }
+        assert_eq!(commit_action(&rows, "add")["path"], "data.parquet");
+        assert_eq!(commit_action(&rows, "txn")["appId"], "app");
+        assert_eq!(commit_action(&rows, "txn")["version"], 7);
+        assert_eq!(
+            commit_action(&rows, "domainMetadata")["domain"],
+            "test.domain"
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::conflict(
+        Rejection::Conflict,
+        FFIKernelError::GenericError,
+        "commit conflict at version 1"
+    )]
+    #[case::failure(
+        Rejection::Failure,
+        FFIKernelError::CatalogError,
+        "catalog unavailable"
+    )]
+    #[tokio::test]
+    async fn catalog_reads_actions_before_rejecting_commit(
+        #[case] rejection: Rejection,
+        #[case] code: FFIKernelError,
+        #[case] message: &str,
+    ) -> KernelResult<()> {
+        // GIVEN: a catalog connector that reads the full request before declining the write.
+        let (url, store) = connector_table(true).await?;
+        let mut connector = Connector {
+            rejection: Some(rejection),
+            ..Default::default()
+        };
+
+        // WHEN: the callback resolves the same retained inputs as a successful commit.
+        let result = commit_with_connector(
+            &mut connector,
+            &url,
+            store.clone(),
+            /* catalog */ true,
+            /* add_column */ false,
+        )?;
+
+        // THEN: the connector read commitInfo followed by add, txn and domain, without writing a
+        // file.
+        assert_extern_result_error_contains(result, code, message);
+        assert_eq!(connector.calls, 1);
+        assert!(connector.catalog);
+        assert_eq!(connector.rows_read, [1, 3]);
+        assert!(connector.committed.is_none());
+        assert_file_absent(store.as_ref(), &connector.staged_path.unwrap()).await;
+        let published = url.join("_delta_log/00000000000000000001.json")?;
+        assert_file_absent(store.as_ref(), &published).await;
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::invalid_builder("")]
+    #[case::discard_transaction("custom")]
+    #[tokio::test]
+    async fn releases_committer_without_an_executor(#[case] operation: &str) -> KernelResult<()> {
+        // GIVEN: a builder and a committer whose destruction is observable.
+        let (url, _store, engine) = setup_domain_metadata_table("drop_committer", false).await?;
+        let drops = Arc::new(AtomicUsize::new(0));
+        let committer: Box<dyn Committer> = Box::new(DropTrackingCommitter(drops.clone()));
+        unsafe {
+            let snapshot = build_snapshot(ffi_str(url.as_str()), engine.shallow_copy());
+            let builder = ok_or_panic(new_update_table_txn_builder_with_custom_operation(
+                snapshot.shallow_copy(),
+                ffi_str(operation),
+                ffi_str("test"),
+                /* data_change */ true,
+                engine.shallow_copy(),
+            ));
+            free_snapshot(snapshot);
+
+            // WHEN: reject an invalid builder or discard the successfully built transaction.
+            let result = update_table_txn_builder_build_declarative_with_committer(
+                builder,
+                engine.shallow_copy(),
+                committer.into(),
+            );
+            if operation.is_empty() {
+                assert_extern_result_error_contains(
+                    result,
+                    FFIKernelError::InvalidTransactionStateError,
+                    "custom operation name cannot be empty",
+                );
+            } else {
+                assert_eq!(drops.load(Ordering::SeqCst), 0);
+                free_declarative_update_table_txn(ok_or_panic(result));
+            }
+            free_engine(engine);
+        }
+
+        // THEN: each path drops the committer exactly once before any executor is supplied.
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_unused_committer_does_not_invoke_callback() {
+        let mut connector = Connector::default();
+        unsafe {
+            free_committer(connector.committer(/* catalog */ true))
+        };
+        assert_eq!(connector.calls, 0);
+    }
+
+    // Execute pre-commit checks but use the trait's default unsupported retention.
+    struct WithoutRetention(SyncPlanExecutor);
+
+    impl PlanExecutor for WithoutRetention {
+        fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
+            self.0.execute_op(op)
+        }
+    }
+
+    #[rstest]
+    #[case::imperative(false, "requires a declarative transaction")]
+    #[case::missing_retention(true, "does not support retaining relations")]
+    #[tokio::test]
+    async fn unsupported_commit_never_calls_connector(
+        #[case] declarative: bool,
+        #[case] reason: &str,
+    ) -> KernelResult<()> {
+        // GIVEN: a path-based update and a declarative callback.
+        let (url, store, engine) = setup_domain_metadata_table("unsupported_commit", false).await?;
+        let builder = metadata_builder(&url, &engine, "test.domain");
+        let mut connector = Connector::default();
+
+        // WHEN: the executor cannot retain actions or the wrong builder consumes the committer.
+        let result = unsafe {
+            let committer = connector.committer(false);
+            let result = if declarative {
+                let txn = ok_or_panic(update_table_txn_builder_build_declarative_with_committer(
+                    builder,
+                    engine.shallow_copy(),
+                    committer,
+                ));
+                let executor = WithoutRetention(SyncPlanExecutor::new(Some(store)));
+                commit_declarative(txn, &engine, Arc::new(executor))
+            } else {
+                let txn = ok_or_panic(update_table_txn_builder_build_with_committer(
+                    builder,
+                    engine.shallow_copy(),
+                    committer,
+                ));
+                update_table_txn_commit(txn, engine.shallow_copy())
+            };
+            free_engine(engine);
+            result
+        };
+
+        // THEN: the caller sees why submission failed and the callback never ran.
+        assert_eq!(connector.calls, 0);
+        assert_extern_result_error_contains(result, FFIKernelError::UnsupportedError, reason);
+        Ok(())
     }
 }

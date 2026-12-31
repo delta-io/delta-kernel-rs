@@ -249,7 +249,7 @@ functions for the returned handle type, including its release function. The
 | `update_table_txn_builder_add_column` / `update_table_txn_builder_add_column_at` / `update_table_txn_builder_set_nullable` | Configure schema evolution before `build()` |
 | `update_table_txn_builder_with_domain_metadata` / `update_table_txn_builder_with_domain_metadata_removed` | Add or remove user domain metadata |
 | `update_table_txn_builder_build` / `update_table_txn_builder_build_with_committer` | Consume the builder and produce an imperative transaction |
-| `update_table_txn_builder_build_declarative` | Build a declarative update with the filesystem committer (`declarative-plans`) |
+| `update_table_txn_builder_build_declarative` / `update_table_txn_builder_build_declarative_with_committer` | Build a declarative update with the filesystem or a supplied committer (`declarative-plans`) |
 | `free_update_table_txn_builder` | Release a builder without building it |
 | `update_table_txn_with_domain_metadata` / `update_table_txn_with_domain_metadata_removed` | Add or remove late-bound domain metadata on a built transaction |
 | `update_table_txn_add_files` | Append file-level write metadata to the transaction |
@@ -284,6 +284,31 @@ Pass the executor directly to `declarative_update_table_txn_commit`, which borro
 it. After the call returns, including on error, call `free_plan_executor` and
 release that commit's relations and callback context. Keep any shared inputs alive
 until their last user finishes.
+
+**Connector-owned commits**
+
+To control the final write, call `get_declarative_callback_committer` and pass its
+handle to `update_table_txn_builder_build_declarative_with_committer`. The build
+consumes both the builder and the committer even on error. Use `free_committer`
+only if you discard the committer before building. Each successful setter carries
+the callback and its context into the replacement transaction. Keep both alive
+until commit or free returns, or a consuming call fails without a replacement.
+
+The callback borrows the commit metadata, retained IDs and a shared
+`delta.kernel.schema.StructType` protobuf until it returns. Resolve the IDs in
+the commit executor's store and write the relations in order, starting with `commitInfo`.
+For path-based tables, create the published file atomically without overwriting it.
+
+For [catalog-managed tables](../catalog_managed/overview.md), set `catalog_managed`
+to true. Write the file at `staged_commit_path` and ask the catalog to ratify that
+same file. Wait for ratification before reporting success or publishing the file.
+You can return the ratified staged URL immediately. Return the published URL only
+after you've published every version through this one in order.
+
+Return the committed file metadata, a conflict at the requested version or an
+error through `FfiCommitResult`. Kernel takes ownership of URL and error message
+handles created with `allocate_kernel_string`. If the outcome is uncertain, check
+the table state before retrying.
 
 | Function | Purpose |
 |----------|---------|

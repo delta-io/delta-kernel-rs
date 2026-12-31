@@ -38,15 +38,47 @@ pub unsafe extern "C" fn update_table_txn_builder_build_declarative(
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveDeclarativeUpdateTableTransaction>> {
     let engine = unsafe { engine.as_ref() };
-    let result = catch_panic(|| -> Result<_> {
-        let builder = unsafe { builder.into_inner() };
-        let txn = builder
-            .with_execution_mode::<Declarative>()
-            .build(engine.engine().as_ref())?;
-        let txn = FfiTransaction::new(txn, Box::new(FileSystemCommitter::new()));
-        Ok(Box::new(txn).into())
+    let result = catch_panic(|| {
+        let builder = unsafe { *builder.into_inner() };
+        build_declarative(builder, engine, Box::new(FileSystemCommitter::new()))
     });
     unsafe { result.into_extern_result(&engine) }
+}
+
+/// Builds a declarative update with a supplied committer.
+///
+/// The committer must support [`Committer::commit_declarative`] for the table's management mode.
+/// Use [`crate::committer::get_declarative_callback_committer`] for a connector-owned commit.
+///
+/// # Safety
+///
+/// All handles must be valid. Borrows `engine` and consumes both `builder` and `committer` even
+/// on error. Successful setters transfer the committer to the replacement transaction. Follow
+/// the callback lifetime requirements of [`crate::committer::get_declarative_callback_committer`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn update_table_txn_builder_build_declarative_with_committer(
+    builder: Handle<ExclusiveUpdateTableTransactionBuilder>,
+    engine: Handle<SharedExternEngine>,
+    committer: Handle<MutableCommitter>,
+) -> ExternResult<Handle<ExclusiveDeclarativeUpdateTableTransaction>> {
+    let engine = unsafe { engine.as_ref() };
+    let result = catch_panic(|| {
+        let builder = unsafe { *builder.into_inner() };
+        let committer = unsafe { committer.into_inner() };
+        build_declarative(builder, engine, committer)
+    });
+    unsafe { result.into_extern_result(&engine) }
+}
+
+fn build_declarative(
+    builder: UpdateTableTransactionBuilder,
+    engine: &dyn ExternEngine,
+    committer: Box<dyn Committer>,
+) -> Result<Handle<ExclusiveDeclarativeUpdateTableTransaction>> {
+    let txn = builder
+        .with_execution_mode::<Declarative>()
+        .build(engine.engine().as_ref())?;
+    Ok(Box::new(FfiTransaction::new(txn, committer)).into())
 }
 
 /// Returns the effective statistics schema, including any requested collation bounds.
@@ -280,9 +312,10 @@ pub unsafe extern "C" fn declarative_update_table_txn_stage_file_additions_ref(
 /// [`get_plan_executor_with_retention`]: crate::plans::get_plan_executor_with_retention
 /// [`free_plan_executor`]: crate::plans::free_plan_executor
 ///
-/// For the final `WriteJson` plan, `CExecuteOpFn` must preserve input order and atomically
-/// create the file without overwriting it. Report `FileAlreadyExists` on conflict. On success,
-/// return `CPlanResult::Data` with the single file metadata row projected by the plan.
+/// A connector callback commits the ordered action IDs retained by this executor.
+/// With the filesystem committer, `CExecuteOpFn` must execute the final `WriteJson` plan in
+/// input order and atomically create the file without overwriting it. Report `FileAlreadyExists`
+/// on conflict. On success, return `CPlanResult::Data` with the projected file metadata row.
 ///
 /// Conflicts and retryable results are returned as errors. A panic or a failure decoding
 /// the result can occur after publication. Check the table state before retrying if the
