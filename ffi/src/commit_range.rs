@@ -19,6 +19,8 @@ use crate::{
 };
 
 #[cfg(feature = "declarative-cdf-in-dev")]
+pub mod file_changes;
+#[cfg(feature = "declarative-cdf-in-dev")]
 pub mod summary;
 
 /// An opaque, shared handle owning a [`CommitRange`] produced by
@@ -696,6 +698,74 @@ mod tests {
         ExclusiveEngineData, TryFromStringSlice, engine_to_handle, free_engine, free_engine_data,
         free_snapshot, kernel_string_slice,
     };
+
+    /// An in-memory table for the tests of the declarative plans over a commit range.
+    #[cfg(feature = "declarative-cdf-in-dev")]
+    pub(super) mod in_memory_table {
+        use std::sync::Arc;
+
+        use delta_kernel::engine::sync::SyncEngine;
+        use delta_kernel::object_store::memory::InMemory;
+        use test_utils::add_commit;
+
+        use crate::commit_range::{
+            SharedCommitRange, commit_range_builder_build, commit_range_builder_for,
+            commit_range_builder_with_end_version,
+        };
+        use crate::ffi_test_utils::{TEST_ERROR_ALLOCATORS, ok_or_panic};
+        use crate::handle::Handle;
+        use crate::{SharedExternEngine, engine_to_handle, kernel_string_slice};
+
+        pub(in crate::commit_range) const TABLE_ROOT: &str = "memory:///";
+        /// Creates a table with one `id` column.
+        pub(in crate::commit_range) const CREATE: &str = concat!(
+            r#"{"commitInfo":{"timestamp":0,"operation":"CREATE TABLE"}}"#,
+            "\n",
+            r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#,
+            "\n",
+            r#"{"metaData":{"id":"00000000-0000-0000-0000-000000000000","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}","partitionColumns":[],"configuration":{"delta.appendOnly":"false"},"createdTime":1000}}"#,
+        );
+        /// Adds the file `a`.
+        pub(in crate::commit_range) const WRITE: &str = concat!(
+            r#"{"commitInfo":{"timestamp":0,"operation":"WRITE","operationMetrics":{"numOutputRows":"3"}}}"#,
+            "\n",
+            r#"{"add":{"path":"a","partitionValues":{},"size":1,"modificationTime":1,"dataChange":true}}"#,
+        );
+
+        /// An engine with a plan executor over a table whose commits are `commits`, and the range
+        /// from `start_version` to the last of them.
+        pub(in crate::commit_range) async fn setup(
+            commits: &[&str],
+            start_version: u64,
+        ) -> (Handle<SharedExternEngine>, Handle<SharedCommitRange>) {
+            let store = Arc::new(InMemory::new());
+            for (version, commit) in commits.iter().enumerate() {
+                add_commit(
+                    TABLE_ROOT,
+                    store.as_ref(),
+                    version as u64,
+                    commit.to_string(),
+                )
+                .await
+                .unwrap();
+            }
+            let engine = engine_to_handle(
+                Arc::new(SyncEngine::new_with_store(store)),
+                TEST_ERROR_ALLOCATORS,
+            );
+            let range = unsafe {
+                let builder = ok_or_panic(commit_range_builder_for(
+                    kernel_string_slice!(TABLE_ROOT),
+                    start_version,
+                    engine.shallow_copy(),
+                ));
+                let end_version = commits.len() as u64 - 1;
+                let builder = commit_range_builder_with_end_version(builder, end_version);
+                ok_or_panic(commit_range_builder_build(builder))
+            };
+            (engine, range)
+        }
+    }
 
     /// Build an in-memory engine handle pre-loaded with a metadata-only commit at each version in
     /// `0..=last_version`. Returns `(engine_handle, table_root)`; the caller frees the engine.

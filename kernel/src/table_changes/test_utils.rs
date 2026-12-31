@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use url::Url;
 
 use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
-use crate::actions::{Metadata, Protocol};
+use crate::actions::{Add, Metadata, Protocol};
 use crate::schema::SchemaRef;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
@@ -70,5 +70,25 @@ pub(crate) fn test_deletion_vector(
         offset: Some(1),
         size_in_bytes: 36,
         cardinality,
+    }
+}
+
+/// An `add` of a 100-byte file without partition values that records its row tracking fields.
+pub(crate) fn row_tracking_add(
+    path: &str,
+    deletion_vector: Option<DeletionVectorDescriptor>,
+    data_change: bool,
+    base_row_id: i64,
+    default_row_commit_version: i64,
+) -> Add {
+    Add {
+        path: path.into(),
+        deletion_vector,
+        partition_values: HashMap::new(),
+        data_change,
+        size: 100,
+        base_row_id: Some(base_row_id),
+        default_row_commit_version: Some(default_row_commit_version),
+        ..Default::default()
     }
 }

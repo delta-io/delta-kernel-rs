@@ -11,13 +11,16 @@ use url::Url;
 
 use super::actions::{ensure_commit_readable, resolve_commit_timestamp};
 use super::schema_changes::{SchemaChange, diff_schemas};
-use super::{CommitOrdering, CommitRange, add_version_context};
+use super::{CommitOrdering, CommitRange, add_version_context, file_data_change};
+use crate::action_reconciliation::plan::VERSION;
 use crate::actions::{
     ADD_NAME, COMMIT_INFO_NAME, METADATA_FIELD, METADATA_NAME, Metadata, PROTOCOL_FIELD,
     PROTOCOL_NAME, Protocol, REMOVE_NAME,
 };
-use crate::expressions::{Expression, Predicate, Scalar, col, column_name, lit, null_lit};
-use crate::plans::ir::nodes::{Agg, ScanFile};
+use crate::expressions::{Expression, Predicate, column_name, lit, null_lit};
+use crate::log_segment::version_tagged_scan_files;
+use crate::path::ParsedLogPath;
+use crate::plans::ir::nodes::Agg;
 use crate::plans::{Plan, PlanBuilder, PlanExecutorExt as _};
 use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema as _, lazy_schema_ref};
 use crate::table_configuration::TableConfiguration;
@@ -47,6 +50,8 @@ impl CommitRange {
     ///   without checking that it is the commit's first action.
     /// - Of the fields that the Delta protocol requires of an `add` or `remove` action, only `path`
     ///   and `dataChange` are checked, because the plan reads no other.
+    /// - A commit whose `add` and `remove` actions do not all have the same `dataChange` is
+    ///   rejected.
     ///
     /// # Errors
     ///
@@ -75,19 +80,8 @@ impl CommitRange {
     /// and aggregates their actions to one row per version with the schema of
     /// [`SummaryPlanRow`].
     fn summary_plan(&self) -> KernelResult<Plan> {
-        let files: Vec<_> = self
-            .commit_files
-            .iter()
-            .map(|commit| {
-                Ok(ScanFile {
-                    meta: commit.location.clone(),
-                    file_constants: vec![Scalar::Long(commit.version_as_i64()?)],
-                })
-            })
-            .collect::<KernelResult<_>>()?;
-        // An action row holds either an add or a remove, so the present one decides.
-        let file_data_change =
-            Expression::coalesce([col!("add.dataChange"), col!("remove.dataChange")]);
+        let files = version_tagged_scan_files(&self.commit_files, ParsedLogPath::version_as_i64)?;
+        let file_data_change = file_data_change();
         let changes_data = Predicate::from_expr(file_data_change.clone());
         PlanBuilder::scan_json(files, &[VERSION], SCAN_SCHEMA.clone())?
             .project_patch(|patch| {
@@ -270,6 +264,16 @@ impl CommitRange {
             KernelError::InvalidProtocol(
                 "found an add or remove action without dataChange".to_string()
             )
+            .into()
+        );
+        let num_file_actions = row.num_add_actions + row.num_remove_actions;
+        require!(
+            row.num_data_change_files == 0 || row.num_data_change_files == num_file_actions,
+            KernelError::InvalidProtocol(format!(
+                "found {} of {num_file_actions} add and remove actions with dataChange true; a \
+                 commit's actions must agree",
+                row.num_data_change_files
+            ))
             .into()
         );
 
@@ -603,7 +607,6 @@ struct SummaryManifestCommit {
     content_root_version: Option<i64>,
 }
 
-const VERSION: &str = "version";
 const NUM_PROTOCOL_ACTIONS: &str = "numProtocolActions";
 const NUM_METADATA_ACTIONS: &str = "numMetadataActions";
 const NUM_COMMIT_INFO_ACTIONS: &str = "numCommitInfoActions";

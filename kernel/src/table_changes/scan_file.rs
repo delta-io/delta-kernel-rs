@@ -498,32 +498,15 @@ mod tests {
     use crate::table_changes::log_replay::{
         table_changes_action_iter, table_changes_action_iter_with_mode,
     };
-    use crate::table_changes::test_utils::{row_tracking_table_config, test_deletion_vector};
+    use crate::table_changes::test_utils::{
+        row_tracking_add, row_tracking_table_config, test_deletion_vector,
+    };
     use crate::table_features::ColumnMappingMode;
     use crate::table_properties::ENABLE_CHANGE_DATA_FEED;
     use crate::unit_test_utils::{
         Action, LocalMockTable, MockProtocolBuilder, MockTableConfigurationBuilder,
         assert_result_error_with_message,
     };
-
-    fn row_tracking_add(
-        path: &str,
-        deletion_vector: Option<DeletionVectorDescriptor>,
-        data_change: bool,
-        base_row_id: i64,
-        default_row_commit_version: i64,
-    ) -> Add {
-        Add {
-            path: path.into(),
-            deletion_vector,
-            partition_values: HashMap::new(),
-            data_change,
-            size: 100,
-            base_row_id: Some(base_row_id),
-            default_row_commit_version: Some(default_row_commit_version),
-            ..Default::default()
-        }
-    }
 
     fn row_tracking_remove(
         path: &str,
