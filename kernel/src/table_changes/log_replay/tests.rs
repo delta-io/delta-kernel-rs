@@ -15,11 +15,12 @@ use crate::path::ParsedLogPath;
 use crate::scan::PhysicalPredicate;
 use crate::scan::state::DvInfo;
 use crate::schema::{DataType, SchemaRef, StructField, schema, schema_ref};
-use crate::table_changes::CdfMode;
 use crate::table_changes::log_replay::LogReplayScanner;
 use crate::table_changes::test_utils::{
-    row_tracking_metadata, row_tracking_table_config, test_deletion_vector,
+    replay_unmapped_unpartitioned_table_changes, row_tracking_metadata, row_tracking_table_config,
+    test_deletion_vector,
 };
+use crate::table_changes::{CdfMode, TableChangesReadConfiguration};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{ColumnMappingMode, TableFeature};
 use crate::table_properties::{
@@ -32,56 +33,6 @@ use crate::unit_test_utils::{
 use crate::{
     DeltaErrorCondition, Engine, Error, KernelError, Predicate, Result, ResultIterator, Version,
 };
-
-fn table_changes_action_iter<I>(
-    engine: Arc<dyn Engine>,
-    configuration: &TableConfiguration,
-    commits: I,
-    schema: SchemaRef,
-    predicate: Option<(crate::PredicateRef, SchemaRef)>,
-) -> Result<impl ResultIterator<TableChangesScanMetadata>>
-where
-    I: IntoIterator<Item = ParsedLogPath>,
-{
-    let commits: Vec<_> = commits.into_iter().collect();
-    let end = commits
-        .last()
-        .map_or(configuration.version(), |c| c.version);
-    super::table_changes_action_iter(
-        engine,
-        configuration,
-        commits,
-        schema,
-        predicate,
-        configuration.version()..=end,
-    )
-}
-
-fn table_changes_action_iter_with_mode<I>(
-    engine: Arc<dyn Engine>,
-    configuration: &TableConfiguration,
-    commits: I,
-    schema: SchemaRef,
-    predicate: Option<(crate::PredicateRef, SchemaRef)>,
-    mode: CdfMode,
-) -> Result<impl ResultIterator<TableChangesScanMetadata>>
-where
-    I: IntoIterator<Item = ParsedLogPath>,
-{
-    let commits: Vec<_> = commits.into_iter().collect();
-    let end = commits
-        .last()
-        .map_or(configuration.version(), |c| c.version);
-    super::table_changes_action_iter_with_mode(
-        engine,
-        configuration,
-        commits,
-        schema,
-        predicate,
-        configuration.version()..=end,
-        mode,
-    )
-}
 
 fn get_schema() -> SchemaRef {
     schema_ref! {
@@ -99,6 +50,27 @@ fn get_default_table_config(table_root: &url::Url) -> TableConfiguration {
         .with_protocol(MockProtocolBuilder::new().with_versions(1, 4).build())
         .with_table_root(table_root)
         .build()
+}
+
+fn table_changes_action_iter<I>(
+    engine: Arc<dyn Engine>,
+    start_table_configuration: &TableConfiguration,
+    commit_files: I,
+    table_schema: SchemaRef,
+    physical_predicate: Option<(crate::PredicateRef, SchemaRef)>,
+) -> Result<impl ResultIterator<TableChangesScanMetadata> + use<I>>
+where
+    I: IntoIterator<Item = ParsedLogPath>,
+    I::IntoIter: Send,
+{
+    replay_unmapped_unpartitioned_table_changes(
+        engine,
+        start_table_configuration,
+        commit_files,
+        table_schema,
+        physical_predicate,
+        CdfMode::ChangeDataFeed,
+    )
 }
 
 /// Helper to create a Metadata action with the given schema and configuration
@@ -122,7 +94,7 @@ fn execute_row_tracking(
     let commits = get_segment(engine.as_ref(), mock_table.table_root(), 0, None)?.into_iter();
     let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = row_tracking_table_config(table_root_url, get_schema());
-    table_changes_action_iter_with_mode(
+    replay_unmapped_unpartitioned_table_changes(
         engine,
         &table_config,
         commits,
@@ -360,40 +332,38 @@ async fn column_mapping_should_succeed() {
         (cm_field("id", DataType::INTEGER, 1)),
         (cm_field("value", DataType::STRING, 2)),
     };
+    let protocol = Protocol::try_new_modern(
+        [TableFeature::DeletionVectors, TableFeature::ColumnMapping],
+        [
+            TableFeature::DeletionVectors,
+            TableFeature::ColumnMapping,
+            TableFeature::ChangeDataFeed,
+        ],
+    )
+    .unwrap();
+    let metadata = Metadata::try_new(
+        None,
+        None,
+        cm_schema,
+        vec![],
+        0,
+        HashMap::from([
+            (
+                "delta.enableDeletionVectors".to_string(),
+                "true".to_string(),
+            ),
+            ("delta.enableChangeDataFeed".to_string(), "true".to_string()),
+            ("delta.columnMapping.mode".to_string(), "id".to_string()),
+        ]),
+    )
+    .unwrap();
 
     let engine = Arc::new(SyncEngine::new());
     let mut mock_table = LocalMockTable::new();
     mock_table
         .commit([
-            Action::Protocol(
-                Protocol::try_new_modern(
-                    [TableFeature::DeletionVectors, TableFeature::ColumnMapping],
-                    [
-                        TableFeature::DeletionVectors,
-                        TableFeature::ColumnMapping,
-                        TableFeature::ChangeDataFeed,
-                    ],
-                )
-                .unwrap(),
-            ),
-            Action::Metadata(
-                Metadata::try_new(
-                    None,
-                    None,
-                    cm_schema.clone(),
-                    vec![],
-                    0,
-                    HashMap::from([
-                        (
-                            "delta.enableDeletionVectors".to_string(),
-                            "true".to_string(),
-                        ),
-                        ("delta.enableChangeDataFeed".to_string(), "true".to_string()),
-                        ("delta.columnMapping.mode".to_string(), "id".to_string()),
-                    ]),
-                )
-                .unwrap(),
-            ),
+            Action::Protocol(protocol.clone()),
+            Action::Metadata(metadata.clone()),
         ])
         .await;
 
@@ -403,10 +373,20 @@ async fn column_mapping_should_succeed() {
 
     let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
-    let res: Result<Vec<_>> =
-        table_changes_action_iter(engine, &table_config, commits, cm_schema, None)
-            .unwrap()
-            .try_collect();
+    let read_table_config =
+        TableConfiguration::try_new(metadata, protocol, table_root_url, 0).unwrap();
+    let read_configuration = TableChangesReadConfiguration::new(&read_table_config);
+    let res: Result<Vec<_>> = super::table_changes_action_iter(
+        engine,
+        &table_config,
+        &read_configuration,
+        commits,
+        None,
+        0..=0,
+        CdfMode::ChangeDataFeed,
+    )
+    .unwrap()
+    .try_collect();
 
     // Column mapping with CDF should now succeed
     assert!(res.is_ok(), "CDF should now support column mapping");
@@ -1331,11 +1311,12 @@ async fn file_meta_timestamp() {
     let file_meta_ts = commit.location.last_modified;
     let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
     let mut table_config = get_default_table_config(&table_root_url);
+    let read_configuration = TableChangesReadConfiguration::new(&table_config);
     let scanner = LogReplayScanner::try_new(
         engine.as_ref(),
         &mut table_config,
         commit,
-        &get_schema(),
+        &read_configuration,
         0..=0,
         CdfMode::ChangeDataFeed,
     )
@@ -1620,11 +1601,12 @@ async fn test_timestamp_with_ict_enabled() {
     let commit = commits.next().unwrap();
     let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
     let mut table_config = get_default_table_config(&table_root_url);
+    let read_configuration = TableChangesReadConfiguration::new(&table_config);
     let scanner = LogReplayScanner::try_new(
         engine.as_ref(),
         &mut table_config,
         commit,
-        &get_schema(),
+        &read_configuration,
         0..=0,
         CdfMode::ChangeDataFeed,
     )
@@ -1672,11 +1654,12 @@ async fn test_timestamp_with_ict_disabled() {
     let commit = commits.next().unwrap();
     let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
     let mut table_config = get_default_table_config(&table_root_url);
+    let read_configuration = TableChangesReadConfiguration::new(&table_config);
     let scanner = LogReplayScanner::try_new(
         engine.as_ref(),
         &mut table_config,
         commit.clone(),
-        &get_schema(),
+        &read_configuration,
         0..=0,
         CdfMode::ChangeDataFeed,
     )
@@ -1731,11 +1714,12 @@ async fn test_timestamp_with_commit_info_not_first() {
     let commit = commits.next().unwrap();
     let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
     let mut table_config = get_default_table_config(&table_root_url);
+    let read_configuration = TableChangesReadConfiguration::new(&table_config);
     let result = LogReplayScanner::try_new(
         engine.as_ref(),
         &mut table_config,
         commit,
-        &get_schema(),
+        &read_configuration,
         0..=0,
         CdfMode::ChangeDataFeed,
     );

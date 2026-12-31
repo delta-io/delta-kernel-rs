@@ -1,12 +1,16 @@
 //! Shared fixtures for table-change unit tests.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use url::Url;
 
 use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
 use crate::actions::{Metadata, Protocol};
+use crate::path::ParsedLogPath;
 use crate::schema::SchemaRef;
+use crate::table_changes::log_replay::{TableChangesScanMetadata, table_changes_action_iter};
+use crate::table_changes::{CdfMode, TableChangesReadConfiguration};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 use crate::table_properties::{
@@ -14,6 +18,7 @@ use crate::table_properties::{
     MATERIALIZED_ROW_ID_COLUMN_NAME,
 };
 use crate::unit_test_utils::{Action, MockTableConfigurationBuilder};
+use crate::{Engine, PredicateRef, Result, ResultIterator};
 
 pub(crate) const TEST_MATERIALIZED_ROW_ID_COLUMN_NAME: &str = "_row_id";
 pub(crate) const TEST_MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME: &str = "_row_commit_version";
@@ -58,6 +63,37 @@ pub(crate) fn row_tracking_table_config(table_root: Url, schema: SchemaRef) -> T
         .with_protocol(row_tracking_protocol())
         .with_table_root(table_root)
         .build()
+}
+
+/// Replays commits with a read configuration fixed to mapping mode `None` and no partition
+/// columns. Tests for per-commit mapping or partition-layout validation must construct a real
+/// `TableChangesReadConfiguration` instead.
+pub(crate) fn replay_unmapped_unpartitioned_table_changes<I>(
+    engine: Arc<dyn Engine>,
+    start_table_configuration: &TableConfiguration,
+    commit_files: I,
+    read_schema: SchemaRef,
+    physical_predicate: Option<(PredicateRef, SchemaRef)>,
+    mode: CdfMode,
+) -> Result<impl ResultIterator<TableChangesScanMetadata> + use<I>>
+where
+    I: IntoIterator<Item = ParsedLogPath>,
+{
+    let commits: Vec<_> = commit_files.into_iter().collect();
+    let end = commits
+        .last()
+        .map_or(start_table_configuration.version(), |c| c.version);
+    let read_configuration =
+        TableChangesReadConfiguration::new_unmapped_unpartitioned_for_test(read_schema);
+    table_changes_action_iter(
+        engine,
+        start_table_configuration,
+        &read_configuration,
+        commits,
+        physical_predicate,
+        start_table_configuration.version()..=end,
+        mode,
+    )
 }
 
 pub(crate) fn test_deletion_vector(

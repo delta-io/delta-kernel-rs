@@ -20,8 +20,8 @@ use crate::path::{AsUrl, ParsedLogPath};
 use crate::scan::data_skipping::DataSkippingFilter;
 use crate::scan::state::DvInfo;
 use crate::schema::{ColumnNamesAndTypes, DataType, SchemaRef, schema_ref};
-use crate::table_changes::CdfMode;
 use crate::table_changes::scan_file::{cdf_scan_row_expression, cdf_scan_row_schema};
+use crate::table_changes::{CdfMode, TableChangesReadConfiguration};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{Operation, TableFeature, format_features};
 use crate::utils::require;
@@ -46,47 +46,21 @@ pub(crate) struct TableChangesScanMetadata {
     pub(crate) remove_dvs: Arc<HashMap<String, DvInfo>>,
 }
 
-/// Given an iterator of [`ParsedLogPath`] returns an iterator of [`TableChangesScanMetadata`].
-/// Each row that is selected in the returned `TableChangesScanMetadata.scan_metadata` (according
-/// to the `selection_vector` field) _must_ be processed to complete the scan. Non-selected
-/// rows _must_ be ignored.
+/// Replays change-feed actions and validates each configuration against the range end.
 ///
-/// Note: The [`ParsedLogPath`]s in the `commit_files` iterator must be ordered, contiguous
-/// (JSON) commit files.
+/// `commit_files` must contain ordered, contiguous JSON commits. Validation errors may be returned
+/// lazily by the resulting iterator. Each row selected by a returned
+/// [`TableChangesScanMetadata::selection_vector`] must be processed; non-selected rows must be
+/// ignored.
+///
+/// [`CdfMode::ChangeDataFeed`] uses `AddCDCFile` actions because they contain changes recorded by
+/// the writer. [`CdfMode::RowTracking`] ignores those actions and reconstructs changes from the
+/// row lineage in `add` and `remove` actions.
 pub(crate) fn table_changes_action_iter<I>(
     engine: Arc<dyn Engine>,
     start_table_configuration: &TableConfiguration,
+    read_configuration: &TableChangesReadConfiguration,
     commit_files: I,
-    table_schema: SchemaRef,
-    physical_predicate: Option<(PredicateRef, SchemaRef)>,
-    range: RangeInclusive<Version>,
-) -> Result<impl ResultIterator<TableChangesScanMetadata> + use<I>>
-where
-    I: IntoIterator<Item = ParsedLogPath>,
-    I::IntoIter: Send,
-{
-    // The data-reading (`execute`) path always uses change-data-file semantics.
-    table_changes_action_iter_with_mode(
-        engine,
-        start_table_configuration,
-        commit_files,
-        table_schema,
-        physical_predicate,
-        range,
-        CdfMode::ChangeDataFeed,
-    )
-}
-
-/// Replays change-feed actions according to `mode`.
-///
-/// [`CdfMode::ChangeDataFeed`] uses `AddCDCFile` actions because they contain changes recorded by
-/// the writer. [`CdfMode::RowTracking`] ignores those actions and reconstructs changes from
-/// row lineage in the data files referenced by `add` and `remove` actions.
-pub(crate) fn table_changes_action_iter_with_mode<I>(
-    engine: Arc<dyn Engine>,
-    start_table_configuration: &TableConfiguration,
-    commit_files: I,
-    table_schema: SchemaRef,
     physical_predicate: Option<(PredicateRef, SchemaRef)>,
     range: RangeInclusive<Version>,
     mode: CdfMode,
@@ -110,6 +84,7 @@ where
         })
         .map(Arc::new);
 
+    let read_configuration = read_configuration.clone();
     let mut current_configuration = start_table_configuration.clone();
     let result = commit_files
         .into_iter()
@@ -119,7 +94,7 @@ where
                 engine.as_ref(),
                 &mut current_configuration,
                 commit_file,
-                &table_schema,
+                &read_configuration,
                 range.clone(),
                 mode,
             )
@@ -151,14 +126,12 @@ where
 ///       `remove_dvs`. Deletion vector resolution affects whether a remove action is selected in
 ///       the second phase, so we must perform it ahead of time in phase 1.
 ///     - Ensure that reading is supported on any protocol updates.
-///     - Ensure that the mode's required table feature remains enabled on metadata updates.
-///     - Ensure that schema updates satisfy the mode's compatibility policy. Change Data Feed mode
-///       requires equality; row-tracking mode allows additive nullable columns and relaxed
-///       nullability, but rejects datatype changes.
+///     - Ensure that the mode's required table feature remains enabled on configuration updates.
+///     - Ensure that updated configurations satisfy the mode's schema compatibility policy. Change
+///       Data Feed mode requires equality; row-tracking mode allows additive nullable columns and
+///       relaxed nullability, but rejects datatype changes.
+///     - Require matching mapping modes and ordered logical and physical partition columns.
 ///     - Read the in-commit timestamp from `CommitInfo` when that feature is enabled.
-///
-/// Note: We check the protocol, mode-specific table feature, and schema compatibility in phase 1
-/// in order to detect errors and fail early.
 ///
 /// Note: The reader feature [`ReaderFeatures::DeletionVectors`] controls whether the table is
 /// allowed to contain deletion vectors. [`TableProperties`].enable_deletion_vectors only
@@ -204,10 +177,11 @@ impl LogReplayScanner {
         engine: &dyn Engine,
         table_configuration: &mut TableConfiguration,
         commit_file: ParsedLogPath,
-        table_schema: &SchemaRef,
+        read_configuration: &TableChangesReadConfiguration,
         range: RangeInclusive<Version>,
         mode: CdfMode,
     ) -> Result<Self> {
+        let read_schema = read_configuration.schema();
         let visitor_schema = PreparePhaseVisitor::schema();
 
         // Note: We do not perform data skipping yet because we need to visit all add and
@@ -255,28 +229,6 @@ impl LogReplayScanner {
             let protocol_opt = Protocol::try_new_from_data(actions.as_ref())?;
             let has_protocol_update = protocol_opt.is_some();
 
-            if let Some(ref metadata) = metadata_opt {
-                let schema = metadata.parse_schema()?;
-                // Compatibility is evaluated against the end version's logical schema.
-                require!(
-                    mode.schemas_compatible(&schema, table_schema.as_ref()),
-                    Error::Delta(DeltaError::change_data_feed_incompatible_schema_change(
-                        *range.start(),
-                        *range.end(),
-                        table_schema,
-                        *range.end(),
-                        commit_file.version,
-                        Some(Box::new(
-                            KernelError::change_data_feed_incompatible_schema_at_version(
-                                table_schema,
-                                &schema,
-                                commit_file.version,
-                            )
-                        )),
-                    ))
-                );
-            }
-
             let was_row_tracking_enabled =
                 table_configuration.is_feature_enabled(&TableFeature::RowTracking);
 
@@ -305,6 +257,28 @@ impl LogReplayScanner {
                     configuration = ?table_configuration.metadata().configuration(),
                     "Table configuration updated during CDF query"
                 );
+                let candidate_schema = table_configuration.logical_schema_ref();
+                require!(
+                    mode.schemas_compatible(candidate_schema, read_schema),
+                    Error::Delta(DeltaError::change_data_feed_incompatible_schema_change(
+                        *range.start(),
+                        *range.end(),
+                        read_schema,
+                        *range.end(),
+                        commit_file.version,
+                        Some(Box::new(
+                            KernelError::change_data_feed_incompatible_schema_at_version(
+                                read_schema,
+                                candidate_schema,
+                                commit_file.version,
+                            )
+                        )),
+                    ))
+                );
+                read_configuration.ensure_partition_columns_compatible(
+                    table_configuration,
+                    commit_file.version,
+                )?;
             }
 
             if has_metadata_update {
@@ -332,6 +306,13 @@ impl LogReplayScanner {
                         }
                         other => other,
                     })?;
+            }
+
+            if has_protocol_update && !has_metadata_update {
+                require!(
+                    table_configuration.is_feature_enabled(&mode.required_feature()),
+                    Error::Kernel(mode.feature_disabled_error(commit_file.version))
+                );
             }
         }
         // We resolve the remove deletion vector map after visiting the entire commit.
