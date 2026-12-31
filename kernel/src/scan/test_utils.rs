@@ -18,7 +18,7 @@ use crate::table_features::ColumnMappingMode;
 use crate::unit_test_utils::string_array_to_engine_data;
 
 // Preserve schema-projected null columns because batch equality checks include them.
-fn parse_batch<S: AsRef<str>>(
+pub(super) fn parse_batch<S: AsRef<str>>(
     json: impl IntoIterator<Item = S>,
     output_schema: SchemaRef,
 ) -> Box<ArrowEngineData> {
