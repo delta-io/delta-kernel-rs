@@ -169,6 +169,7 @@ test_utils = { path = "../test-utils", default-features = false }
 # Used by integration tests that bridge object_store's async API in test setup.
 tokio = { version = "1.47", features = ["rt-multi-thread", "macros"] }
 criterion = "0.5"
+peak_alloc = "0.3"
 # Used for testing parse_url_opts extensibility
 hdfs-native-object-store = { version = "0.16.0" }
 hdfs-native = "0.13.4"
@@ -190,6 +191,10 @@ harness = false
 
 [[bench]]
 name = "expression_bench"
+harness = false
+
+[[bench]]
+name = "parquet_read"
 harness = false
 
 # Single integration test binary. Linking each integration test as a separate
