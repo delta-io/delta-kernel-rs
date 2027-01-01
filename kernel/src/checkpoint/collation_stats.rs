@@ -412,7 +412,11 @@ mod tests {
             } else {
                 writer.write_checkpoint_without_sidecars(&engine, Default::default())?
             };
-            writer.finalize(&engine, &written.last_checkpoint_stats)?;
+            writer.write_last_checkpoint(
+                &engine,
+                &written.last_checkpoint_stats,
+                written.v2_checkpoint,
+            )?;
             let reloaded = Snapshot::builder_for("memory:///").build(&engine)?;
             assert_eq!(reloaded.log_segment().checkpoint_version, Some(version));
             let scan = reloaded.scan_builder().build()?;

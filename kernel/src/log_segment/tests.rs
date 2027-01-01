@@ -5525,6 +5525,7 @@ async fn test_try_new_with_checkpoint(
         "checkpoint.3a0d65cd-4056-49b8-937b-95f9e3ee90e5.parquet"
     )]
     ckpt_suffix: &str,
+    #[values(None, Some(1), Some(2), Some(3))] hint_version: Option<u64>,
     #[case] crc_version: Option<u64>,
     #[case] expected_crc_version: Option<u64>,
 ) {
@@ -5537,6 +5538,10 @@ async fn test_try_new_with_checkpoint(
         ..Default::default()
     })
     .await;
+    log_segment.last_checkpoint_metadata = hint_version.map(|version| LastCheckpointHint {
+        version,
+        ..Default::default()
+    });
     if let Some(v) = crc_version {
         // Bypass try_new_with_crc_file's end_version check so we can plant a stale CRC.
         log_segment.listed.latest_crc_file =
@@ -5557,7 +5562,10 @@ async fn test_try_new_with_checkpoint(
     );
     assert!(result.listed.ascending_commit_files.is_empty());
     assert!(result.listed.ascending_compaction_files.is_empty());
-    assert!(result.last_checkpoint_metadata.is_none());
+    assert_eq!(
+        result.last_checkpoint_version(),
+        hint_version.filter(|v| *v > CHECKPOINT_VERSION)
+    );
     assert_eq!(
         result.listed.latest_crc_file.as_ref().map(|c| c.version),
         expected_crc_version

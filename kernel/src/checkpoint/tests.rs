@@ -4,30 +4,33 @@ use std::time::Duration;
 
 use serde_json::{Value, from_slice, json};
 use tempfile::tempdir;
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use test_utils::assert_result_error_with_message;
-use test_utils::{TestAction, actions_to_string, add_commit, delta_path_for_version};
+use test_utils::{
+    TestAction, actions_to_string, add_commit, assert_result_error_with_message,
+    delta_path_for_version,
+};
 use url::Url;
 
 use crate::action_reconciliation::{
     ActionReconciliationIterator, ActionReconciliationIteratorState, DEFAULT_RETENTION_SECS,
     deleted_file_retention_timestamp_with_time,
 };
-use crate::actions::{Add, CheckpointMetadata, Metadata, Protocol};
+use crate::actions::{
+    Add, CheckpointMetadata, DOMAIN_METADATA_FIELD, DomainMetadata, Metadata, PROTOCOL_FIELD,
+    Protocol, SET_TRANSACTION_FIELD, SetTransaction,
+};
 use crate::arrow::array::{
-    Array, AsArray, Int64Array, MapArray, RecordBatch, StructArray, create_array,
+    Array, AsArray, Int64Array, MapArray, RecordBatch, StringArray, StructArray, create_array,
 };
 use crate::arrow::datatypes::{DataType, Field, Schema};
 use crate::checkpoint::{
-    CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointWriter, LastCheckpointHintStats,
-    create_last_checkpoint_data,
+    CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointSpec, CheckpointWriter, LastCheckpointHintStats,
+    V2CheckpointConfig, create_last_checkpoint_data,
 };
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use crate::committer::FileSystemCommitter;
-use crate::engine::DelegatingEngine;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::SyncEngine;
+use crate::engine::{CountingEngine, DelegatingEngine};
+use crate::last_checkpoint_hint::LastCheckpointV2;
 use crate::log_replay::HasSelectionVector;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
@@ -36,7 +39,7 @@ use crate::schema::{DataType as KernelDataType, StructField, schema_ref};
 use crate::table_features::TableFeature;
 use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
-use crate::unit_test_utils::Action;
+use crate::unit_test_utils::{Action, string_array_to_engine_data};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::unit_test_utils::{
     adaptive_metadata_table_configuration, test_schema_flat_with_column_mapping,
@@ -341,7 +344,7 @@ async fn assert_last_checkpoint_contents(
     expected_size: u64,
     expected_num_add_files: u64,
     expected_size_in_bytes: u64,
-) -> KernelResult<()> {
+) -> KernelResult<Value> {
     let last_checkpoint_data = read_last_checkpoint_file(store).await?;
     for (name, expected) in [
         ("version", expected_version),
@@ -351,7 +354,7 @@ async fn assert_last_checkpoint_contents(
     ] {
         assert_eq!(last_checkpoint_data[name], json!(expected), "{name}");
     }
-    Ok(())
+    Ok(last_checkpoint_data)
 }
 
 /// Reads the `_last_checkpoint` file from storage
@@ -436,7 +439,9 @@ async fn test_v1_checkpoint_latest_version_by_default() -> Result<()> {
     // - size: 1 metadata + 1 protocol + 1 add action + 1 remove action
     // - numOfAddFiles: 1 add file from 2nd commit (fake_path_2)
     // - sizeInBytes: passed to finalize (10)
-    assert_last_checkpoint_contents(&store, 2, 4, 1, size_in_bytes).await?;
+    let last_checkpoint_hint =
+        assert_last_checkpoint_contents(&store, 2, 4, 1, size_in_bytes).await?;
+    assert!(last_checkpoint_hint.get("v2Checkpoint").is_none());
 
     Ok(())
 }
@@ -738,8 +743,609 @@ async fn test_v2_checkpoint_supported_table() -> Result<()> {
     // - size: 1 metadata + 1 protocol + 1 add action + 1 remove action + 1 checkpointMetadata
     // - numOfAddFiles: 1 add file from version 0
     // - sizeInBytes: passed to finalize (10)
-    assert_last_checkpoint_contents(&store, 1, 5, 1, size_in_bytes).await?;
+    let last_checkpoint_hint =
+        assert_last_checkpoint_contents(&store, 1, 5, 1, size_in_bytes).await?;
+    assert!(last_checkpoint_hint.get("v2Checkpoint").is_none());
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn classic_sidecar_checkpoint_keeps_flat_hint_totals() -> Result<()> {
+    // GIVEN: A V2 table with one Add.
+    let (store, _) = new_in_memory_store();
+    let engine = SyncEngine::new_with_store(store.clone());
+    let protocol = create_v2_checkpoint_protocol_action();
+    write_commit_to_store(
+        &store,
+        vec![
+            protocol,
+            create_metadata_action(),
+            create_add_action("a.parquet"),
+        ],
+        0, /* version */
+    )
+    .await?;
+    // WHEN: The public writer creates a classic root and one sidecar.
+    let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
+    let spec = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+        file_actions_per_sidecar_hint: None,
+    });
+    snapshot.checkpoint(&engine, Some(&spec))?;
+
+    // THEN: The flat hint matches the root and retains all five actions after reload.
+    let hint_json = read_last_checkpoint_file(&store).await?;
+    assert!(hint_json.get("v2Checkpoint").is_none());
+    let reloaded = Snapshot::builder_for("memory:///").build(&engine)?;
+    let last_checkpoint_hint = reloaded.log_segment().checkpoint_hint().unwrap();
+    assert_eq!(last_checkpoint_hint.size(), 5);
+    assert_eq!(last_checkpoint_hint.raw_num_add_files(), Some(1));
+    Ok(())
+}
+
+fn write_uuid_sidecar_checkpoint(
+    writer: CheckpointWriter,
+    engine: &dyn Engine,
+) -> KernelResult<FileMeta> {
+    let root = crate::path::ParsedLogPath::new_uuid_parquet_checkpoint(
+        writer.snapshot.table_root(),
+        writer.snapshot.version(),
+    )?;
+    let info = writer.write_sidecar_checkpoint_at(
+        engine,
+        1, /* file_actions_per_sidecar_hint */
+        Default::default(),
+        root,
+    )?;
+    writer.write_last_checkpoint(engine, &info.last_checkpoint_stats, info.v2_checkpoint)?;
+    Ok(info.file_meta)
+}
+
+#[tokio::test]
+async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> {
+    // GIVEN: Unsorted transactions and domains, followed by updates and a removal.
+    let (store, log_root) = new_in_memory_store();
+    let engine = Arc::new(SyncEngine::new_with_store(store.clone()));
+    let protocol = Protocol::try_new_modern(["v2Checkpoint"], ["v2Checkpoint", "domainMetadata"])?;
+    let metadata = create_metadata_action_with_config(HashMap::from([(
+        "delta.checkpointPolicy".into(),
+        "v2".into(),
+    )]));
+    let expected_metadata = json!(metadata);
+    let mut initial_actions = vec![
+        Action::Protocol(protocol.clone()),
+        metadata,
+        create_add_action("one.parquet"),
+    ];
+    for key in [
+        "settings", "retired", "metrics", "billing", "audit", "alerts",
+    ] {
+        initial_actions.push(Action::DomainMetadata(DomainMetadata::new(
+            key.into(),
+            "{}".into(),
+        )));
+    }
+    for app_id in ["reports", "metrics", "billing", "app", "analytics"] {
+        initial_actions.push(Action::Txn(SetTransaction::new(
+            app_id.into(),
+            1,
+            None, /* last_updated */
+        )));
+    }
+    write_commit_to_store(&store, initial_actions, 0 /* version */).await?;
+    let latest_txn = SetTransaction::new("app".into(), 2, Some(123));
+    let settings_domain = DomainMetadata::new("settings".into(), r#"{"key":"value"}"#.into());
+    write_commit_to_store(
+        &store,
+        vec![
+            Action::DomainMetadata(DomainMetadata::remove("retired".into(), "{}".into())),
+            Action::DomainMetadata(settings_domain.clone()),
+            Action::Txn(latest_txn.clone()),
+            create_remove_action("two.parquet"),
+        ],
+        1, /* version */
+    )
+    .await?;
+    let snapshot = Snapshot::builder_for("memory:///").build(engine.as_ref())?;
+    let writer = snapshot.create_checkpoint_writer(engine.as_ref())?;
+
+    // WHEN: The writer splits the two commits into separate sidecars and publishes its hint.
+    let counting_engine = CountingEngine::new(engine.clone());
+    let root_file = write_uuid_sidecar_checkpoint(writer, &counting_engine)?;
+
+    // THEN: The only storage calls are the three verification heads and the hint put.
+    assert_eq!(counting_engine.storage.op_count(), 4);
+    assert_eq!(
+        counting_engine.parquet.op_count(),
+        3,
+        "only the three writes"
+    );
+    let hint_json = read_last_checkpoint_file(&store).await?;
+    assert_eq!(hint_json["version"], 1);
+    // Thirteen non-file actions, two file actions and two sidecar references.
+    assert_eq!(hint_json["size"], 17);
+    assert_eq!(hint_json["numOfAddFiles"], 1);
+    assert!(hint_json.get("checksum").is_none());
+    for field in ["tags", "parts", "checkpointSchema"] {
+        assert_eq!(hint_json.get(field), Some(&Value::Null), "{field}");
+    }
+
+    let v2_checkpoint = &hint_json["v2Checkpoint"];
+    let root = crate::path::ParsedLogPath::new(root_file).unwrap();
+    assert_eq!(root.file_type, crate::path::LogPathFileType::UuidCheckpoint);
+    assert_eq!(v2_checkpoint["path"], root.filename);
+    assert_eq!(v2_checkpoint["sizeInBytes"], root.location.size);
+    assert_eq!(
+        v2_checkpoint["modificationTime"],
+        root.location.last_modified
+    );
+    let sidecar_files = v2_checkpoint["sidecarFiles"].as_array().unwrap();
+    assert_eq!(sidecar_files.len(), 2);
+    assert_ne!(sidecar_files[0]["path"], sidecar_files[1]["path"]);
+    let mut sidecar_bytes = 0;
+    for sidecar_file in sidecar_files {
+        let sidecar_path = sidecar_file["path"].as_str().unwrap();
+        assert!(!sidecar_path.contains('/'));
+        let sidecar_url = log_root.join(&format!("_sidecars/{sidecar_path}")).unwrap();
+        let sidecar_metadata = engine.storage_handler().head(&sidecar_url)?;
+        assert_eq!(sidecar_file["sizeInBytes"], sidecar_metadata.size);
+        assert_eq!(
+            sidecar_file["modificationTime"],
+            sidecar_metadata.last_modified
+        );
+        assert_eq!(sidecar_file.get("tags"), Some(&Value::Null));
+        sidecar_bytes += sidecar_metadata.size;
+    }
+    assert_eq!(hint_json["sizeInBytes"], root.location.size + sidecar_bytes);
+
+    // THEN: The hint groups actions by type and sorts transactions and domains by key.
+    let non_file_actions = v2_checkpoint["nonFileActions"].as_array().unwrap();
+    assert_eq!(non_file_actions.len(), 13);
+    assert_eq!(non_file_actions[0], json!({"protocol": protocol}));
+    assert_eq!(non_file_actions[1], expected_metadata);
+    let transactions = &non_file_actions[2..7];
+    let domains = &non_file_actions[7..12];
+    assert_eq!(
+        transactions
+            .iter()
+            .map(|row| row["txn"]["appId"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["analytics", "app", "billing", "metrics", "reports"]
+    );
+    assert_eq!(
+        domains
+            .iter()
+            .map(|row| row["domainMetadata"]["domain"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["alerts", "audit", "billing", "metrics", "settings"]
+    );
+    // The newer app transaction and settings domain replace their earlier versions.
+    assert_eq!(transactions[1], json!({"txn": latest_txn}));
+    assert_eq!(domains[4], json!({"domainMetadata": settings_domain}));
+    let checkpoint_metadata = &non_file_actions[12]["checkpointMetadata"];
+    assert_eq!(checkpoint_metadata["version"], 1);
+    let checkpoint_tags = &checkpoint_metadata["tags"];
+    assert_eq!(checkpoint_tags.as_object().unwrap().len(), 4);
+    assert_eq!(checkpoint_tags["numOfAddFiles"], "1");
+    assert_eq!(checkpoint_tags["sidecarNumActions"], "2");
+    assert_eq!(
+        checkpoint_tags["sidecarSizeInBytes"],
+        sidecar_bytes.to_string()
+    );
+    let sidecar_schema: crate::schema::StructType =
+        serde_json::from_str(checkpoint_tags["sidecarFileSchema"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        sidecar_schema.field_names().collect::<Vec<_>>(),
+        ["add", "remove"]
+    );
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::empty(0, 3)]
+#[case::at_limits(30, 30)]
+#[case::omit_sidecars(31, 30)]
+#[case::omit_actions(30, 31)]
+#[case::omit_both(31, 31)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn last_checkpoint_hint_omits_oversized_lists_independently(
+    #[case] num_sidecars: usize,
+    #[case] num_non_file_actions: usize,
+) -> Result<()> {
+    // GIVEN: Protocol, metadata, and checkpointMetadata count toward the non-file limit.
+    let (store, _) = new_in_memory_store();
+    let engine = SyncEngine::new_with_store(store.clone());
+    let mut initial_actions = vec![
+        create_v2_checkpoint_protocol_action(),
+        create_metadata_action(),
+    ];
+    for app_id in 0..num_non_file_actions - 3 {
+        initial_actions.push(Action::Txn(SetTransaction::new(
+            format!("app-{app_id}"),
+            1,
+            None, /* last_updated */
+        )));
+    }
+    write_commit_to_store(&store, initial_actions, 0).await?;
+    for version in 1..=num_sidecars {
+        write_commit_to_store(
+            &store,
+            vec![create_add_action(&format!("{version}.parquet"))],
+            version as u64,
+        )
+        .await?;
+    }
+
+    // WHEN: Each add batch produces one sidecar.
+    let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
+    write_uuid_sidecar_checkpoint(snapshot.create_checkpoint_writer(&engine)?, &engine)?;
+
+    // THEN: Oversized fields disappear entirely while the totals still include every action.
+    let hint_json = read_last_checkpoint_file(&store).await?;
+    assert_eq!(hint_json["size"], num_non_file_actions + 2 * num_sidecars);
+    let v2_checkpoint = &hint_json["v2Checkpoint"];
+    for (field_name, num_entries) in [
+        ("sidecarFiles", num_sidecars),
+        ("nonFileActions", num_non_file_actions),
+    ] {
+        assert_eq!(
+            v2_checkpoint
+                .get(field_name)
+                .map(|list| list.as_array().unwrap().len()),
+            (num_entries <= 30).then_some(num_entries),
+            "{field_name}"
+        );
+    }
+
+    // WHEN: A fresh snapshot selects the same UUID root.
+    let reloaded_snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
+    let segment = reloaded_snapshot.log_segment();
+
+    // THEN: Replay accepts this UUID hint, including each list that fits.
+    let last_checkpoint_hint = segment.checkpoint_hint().unwrap();
+    let v2_checkpoint = last_checkpoint_hint.v2_checkpoint.as_ref().unwrap();
+    assert_eq!(v2_checkpoint.sidecar_files.is_some(), num_sidecars <= 30);
+    assert_eq!(
+        v2_checkpoint.non_file_actions.is_some(),
+        num_non_file_actions <= 30
+    );
+    assert_eq!(
+        segment.checkpoint_hint_sidecars().is_some(),
+        num_sidecars <= 30
+    );
+
+    // The scheduling API reads the matching hint independently of replay.
+    let last_checkpoint_hint = reloaded_snapshot
+        .reader()
+        .get_last_checkpoint_hint(&engine)?
+        .unwrap();
+    assert_eq!(
+        last_checkpoint_hint.estimated_num_sidecars(),
+        (num_non_file_actions <= 30 || num_sidecars <= 30).then_some(num_sidecars)
+    );
+    assert_eq!(last_checkpoint_hint.size, hint_json["size"]);
+    assert_eq!(
+        last_checkpoint_hint.num_of_add_files,
+        Some(num_sidecars as i64)
+    );
+    assert_eq!(
+        last_checkpoint_hint.size_in_bytes,
+        hint_json["sizeInBytes"].as_i64()
+    );
+    Ok(())
+}
+
+#[test]
+fn last_checkpoint_hint_rejects_missing_root_actions() -> KernelResult<()> {
+    // GIVEN: A missing sidecar batch is valid, but a row with no action is malformed.
+    assert_eq!(LastCheckpointV2::collect_sidecars(None)?, Some(vec![]));
+    let empty_row = SyncEngine::new().json_handler().parse_json(
+        string_array_to_engine_data(StringArray::from(vec!["{}"])),
+        CHECKPOINT_ACTIONS_SCHEMA_V2.clone(),
+    )?;
+    // WHEN: Each collector decodes the all-null row.
+    let sidecars = LastCheckpointV2::collect_sidecars(Some(empty_row.as_ref()));
+    let checkpoint_metadata = CheckpointMetadata::new(0, None /* tags */);
+    let non_file_actions =
+        LastCheckpointV2::collect_non_file_actions(&[empty_row], &checkpoint_metadata);
+
+    // THEN: Both collectors report an internal error identifying the missing action.
+    assert!(matches!(
+        sidecars.as_ref().unwrap_err().without_backtrace(),
+        KernelError::InternalError(_)
+    ));
+    assert_result_error_with_message(sidecars, "missing sidecar path in checkpoint root");
+    assert!(matches!(
+        non_file_actions.as_ref().unwrap_err().without_backtrace(),
+        KernelError::InternalError(_)
+    ));
+    assert_result_error_with_message(non_file_actions, "unrecognized non-file checkpoint action");
+    Ok(())
+}
+
+#[test]
+fn last_checkpoint_hint_preserves_null_map_handling() -> KernelResult<()> {
+    // GIVEN: An engine batch with relaxed map nullability and a null configuration entry.
+    let non_file_action_schema = schema_ref! {
+        (&PROTOCOL_FIELD),
+        nullable "metaData": {
+            not_null "id": STRING,
+            nullable "name": STRING,
+            nullable "description": STRING,
+            not_null "format": {
+                not_null "provider": STRING,
+                nullable "options": { STRING => nullable STRING },
+            },
+            not_null "schemaString": STRING,
+            not_null "partitionColumns": [ not_null STRING ],
+            nullable "createdTime": LONG,
+            nullable "configuration": { STRING => nullable STRING },
+        },
+        (&SET_TRANSACTION_FIELD),
+        (&DOMAIN_METADATA_FIELD),
+    };
+    let mut metadata_row = json!(create_metadata_action());
+    metadata_row["metaData"]["format"]["options"] = Value::Null;
+    metadata_row["metaData"]["configuration"] = json!({"keep": "value", "ignored": null});
+    let metadata_batch = SyncEngine::new().json_handler().parse_json(
+        string_array_to_engine_data(StringArray::from(vec![metadata_row.to_string()])),
+        non_file_action_schema,
+    )?;
+
+    // WHEN: The writer collects the root's non-file actions.
+    let checkpoint_metadata = CheckpointMetadata::new(0, None /* tags */);
+    let non_file_actions =
+        LastCheckpointV2::collect_non_file_actions(&[metadata_batch], &checkpoint_metadata)?
+            .unwrap();
+
+    // THEN: The hint uses the same map defaults and null handling as metadata replay.
+    metadata_row["metaData"]["format"]["options"] = json!({});
+    metadata_row["metaData"]["configuration"] = json!({"keep": "value"});
+    assert_eq!(
+        json!(non_file_actions),
+        json!([metadata_row, {"checkpointMetadata": checkpoint_metadata}])
+    );
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::one_sidecar(1)]
+#[case::many_sidecars(31)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn last_checkpoint_hint_tracks_the_selected_sidecar_checkpoint(
+    #[case] num_add_commits: u64,
+) -> crate::Result<()> {
+    // GIVEN: Each commit after version zero adds one file. Each file gets its own sidecar.
+    let (store, _) = new_in_memory_store();
+    let engine = SyncEngine::new_with_store(store.clone());
+    write_commit_to_store(
+        &store,
+        vec![
+            create_v2_checkpoint_protocol_action(),
+            create_metadata_action(),
+        ],
+        0, /* version */
+    )
+    .await?;
+    for version in 1..=num_add_commits {
+        write_commit_to_store(
+            &store,
+            vec![create_add_action(&format!("{version}.parquet"))],
+            version,
+        )
+        .await?;
+    }
+    let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
+    let counting_engine =
+        CountingEngine::new_only_storage_io(Arc::new(SyncEngine::new_with_store(store.clone())));
+    assert!(
+        snapshot
+            .reader()
+            .get_last_checkpoint_hint(&counting_engine)?
+            .is_none()
+    );
+    assert_eq!(counting_engine.storage.op_count(), 0);
+    let checkpoint_spec = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+        file_actions_per_sidecar_hint: Some(1),
+    });
+
+    // WHEN: The writer publishes the checkpoint and returns a snapshot.
+    let (_, checkpointed_snapshot) = snapshot.checkpoint(&engine, Some(&checkpoint_spec))?;
+
+    // THEN: Reading the published hint takes one storage operation and no Parquet reads.
+    let last_checkpoint_hint = checkpointed_snapshot
+        .reader()
+        .get_last_checkpoint_hint(&counting_engine)?
+        .unwrap();
+    assert_eq!(counting_engine.storage.op_count(), 1);
+    assert_eq!(last_checkpoint_hint.version(), num_add_commits);
+    assert_eq!(last_checkpoint_hint.num_add_files(), Some(num_add_commits));
+    assert_eq!(last_checkpoint_hint.estimated_num_sidecars(), None);
+    assert_eq!(last_checkpoint_hint.num_remove_files(), None);
+    assert_eq!(
+        last_checkpoint_hint.oldest_sidecar_modification_time(),
+        None
+    );
+    assert_eq!(last_checkpoint_hint.sidecar_size_in_bytes(), None);
+    let hint_json = read_last_checkpoint_file(&store).await?;
+    assert!(hint_json.get("v2Checkpoint").is_none());
+    assert_eq!(hint_json["size"], 3 + 2 * num_add_commits);
+    assert_eq!(hint_json["numOfAddFiles"], num_add_commits);
+    let root = &checkpointed_snapshot.log_segment().listed.checkpoint_parts[0];
+    assert_eq!(
+        root.file_type,
+        crate::path::LogPathFileType::ClassicCheckpoint
+    );
+    assert!(hint_json["sizeInBytes"].as_u64().unwrap() > root.location.size);
+
+    let reloaded_snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
+    assert_eq!(
+        reloaded_snapshot
+            .reader()
+            .get_last_checkpoint_hint(&counting_engine)?
+            .as_ref(),
+        Some(&last_checkpoint_hint)
+    );
+    assert_eq!(counting_engine.storage.op_count(), 2);
+    assert_eq!(
+        reloaded_snapshot.log_segment().checkpoint_hint(),
+        Some(&last_checkpoint_hint)
+    );
+    #[cfg(feature = "declarative-plans")]
+    {
+        let info = reloaded_snapshot
+            .reader()
+            .get_checkpoint_info(&engine)?
+            .unwrap();
+        assert_eq!(info.last_checkpoint().size(), last_checkpoint_hint.size());
+        assert_eq!(info.leaf_file_count(), num_add_commits as usize);
+        assert_eq!(hint_json["sizeInBytes"], info.size_in_bytes());
+    }
+    assert!(
+        reloaded_snapshot
+            .log_segment()
+            .checkpoint_hint_sidecars()
+            .is_none()
+    );
+    assert!(
+        reloaded_snapshot
+            .log_segment()
+            .checkpoint_hint_sidecar_file_schema()
+            .is_none()
+    );
+
+    // WHEN: A commit advances the table without changing the selected checkpoint.
+    let next_version = num_add_commits + 1;
+    write_commit_to_store(
+        &store,
+        vec![create_add_action("tail.parquet")],
+        next_version,
+    )
+    .await?;
+    let snapshot_after_commit =
+        Snapshot::builder_from(checkpointed_snapshot.clone()).build(&engine)?;
+    assert_eq!(snapshot_after_commit.version(), next_version);
+    assert_eq!(
+        snapshot_after_commit
+            .reader()
+            .get_last_checkpoint_hint(&engine)?,
+        Some(last_checkpoint_hint)
+    );
+
+    // THEN: The same hint remains available until the next checkpoint replaces it.
+    let (_, next_checkpointed_snapshot) =
+        snapshot_after_commit.checkpoint(&engine, Some(&checkpoint_spec))?;
+    let next_checkpoint_hint = next_checkpointed_snapshot
+        .reader()
+        .get_last_checkpoint_hint(&engine)?
+        .unwrap();
+    assert_eq!(next_checkpoint_hint.version(), next_version);
+    assert_eq!(
+        next_checkpoint_hint.num_add_files(),
+        Some(num_add_commits + 1)
+    );
+    let snapshot_from_listing = Snapshot::builder_from(checkpointed_snapshot).build(&engine)?;
+    assert_eq!(
+        snapshot_from_listing.log_segment().checkpoint_version,
+        Some(next_version)
+    );
+    assert_eq!(
+        snapshot_from_listing
+            .reader()
+            .get_last_checkpoint_hint(&engine)?,
+        Some(next_checkpoint_hint)
+    );
+    assert!(
+        snapshot_after_commit
+            .reader()
+            .get_last_checkpoint_hint(&engine)?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_or_invalid_hint_after_snapshot_load() -> Result<()> {
+    // GIVEN: A snapshot with a matching hint on disk.
+    let (store, _) = new_in_memory_store();
+    let engine = SyncEngine::new_with_store(store.clone());
+    write_commit_to_store(
+        &store,
+        vec![
+            create_basic_protocol_action(),
+            create_metadata_action(),
+            create_add_action("A"),
+        ],
+        0, /* version */
+    )
+    .await?;
+    let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
+    snapshot.checkpoint(&engine, Some(&CheckpointSpec::V1))?;
+    let loaded = Snapshot::builder_for("memory:///").build(&engine)?;
+    let reader = loaded.reader();
+    assert!(reader.get_last_checkpoint_hint(&engine)?.is_some());
+
+    // WHEN: The hint disappears or the latest contents cannot be parsed.
+    let hint_path = Path::from("_delta_log/_last_checkpoint");
+    store.delete(&hint_path).await.unwrap();
+    assert!(reader.get_last_checkpoint_hint(&engine)?.is_none());
+    store.put(&hint_path, "{".into()).await.unwrap();
+
+    // THEN: Repeating the lookup never returns the previously loaded statistics.
+    assert!(reader.get_last_checkpoint_hint(&engine)?.is_none());
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::v1(false)]
+#[case::inline_v2(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_checkpoint_hint_keeps_only_published_totals(
+    #[case] use_v2: bool,
+) -> crate::Result<()> {
+    // GIVEN: A table with a single checkpoint candidate.
+    let (store, _) = new_in_memory_store();
+    let engine = SyncEngine::new_with_store(store.clone());
+    let protocol = if use_v2 {
+        create_v2_checkpoint_protocol_action()
+    } else {
+        Action::Protocol(Protocol::try_new_legacy(
+            1, /* min_reader_version */
+            2, /* min_writer_version */
+        )?)
+    };
+    write_commit_to_store(
+        &store,
+        vec![protocol, create_metadata_action(), create_add_action("A")],
+        0, /* version */
+    )
+    .await?;
+    let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
+    let checkpoint_spec = if use_v2 {
+        CheckpointSpec::V2(V2CheckpointConfig::NoSidecar)
+    } else {
+        CheckpointSpec::V1
+    };
+
+    // WHEN: The writer publishes the checkpoint and returns a snapshot.
+    let (_, checkpointed_snapshot) = snapshot.checkpoint(&engine, Some(&checkpoint_spec))?;
+
+    // THEN: The inline hint has totals but no sidecar or Remove statistics.
+    let last_checkpoint_hint = checkpointed_snapshot
+        .reader()
+        .get_last_checkpoint_hint(&engine)?
+        .unwrap();
+    assert_eq!(last_checkpoint_hint.num_add_files(), Some(1));
+    assert_eq!(last_checkpoint_hint.estimated_num_sidecars(), None);
+    assert_eq!(last_checkpoint_hint.num_remove_files(), None);
+    assert_eq!(last_checkpoint_hint.sidecar_size_in_bytes(), None);
+    let reloaded_snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
+    assert_eq!(
+        reloaded_snapshot
+            .reader()
+            .get_last_checkpoint_hint(&engine)?,
+        Some(last_checkpoint_hint)
+    );
     Ok(())
 }
 
@@ -1167,7 +1773,27 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
     assert_eq!(snapshot_v1.log_segment().last_checkpoint_version(), Some(2));
     let hint_path = Path::from("_delta_log/_last_checkpoint");
     let previous_hint = store.get(&hint_path).await.unwrap().bytes().await.unwrap();
-    write_v1_checkpoint(&snapshot_v1, &engine, declarative)?;
+    assert!(
+        snapshot_v1
+            .reader()
+            .get_last_checkpoint_hint(&engine)?
+            .is_none()
+    );
+    if declarative {
+        write_v1_checkpoint(&snapshot_v1, &engine, declarative)?;
+    } else {
+        let (_, historical_snapshot) = snapshot_v1.checkpoint(&engine, None /* spec */)?;
+        assert_eq!(
+            historical_snapshot.log_segment().last_checkpoint_version(),
+            Some(2)
+        );
+        assert!(
+            historical_snapshot
+                .reader()
+                .get_last_checkpoint_hint(&engine)?
+                .is_none()
+        );
+    }
 
     // THEN: the checkpoint exists and every byte of the newer hint is unchanged.
     assert_eq!(

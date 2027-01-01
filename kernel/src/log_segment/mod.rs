@@ -883,6 +883,10 @@ impl LogSegment {
     /// If the existing `latest_crc_file` is older than the new checkpoint version, it is
     /// cleared to preserve the `LogSegmentFiles` invariant that `latest_crc_file.version >=
     /// checkpoint version`.
+    ///
+    /// The segment retains a newer hint it has already observed so subsequent writes skip
+    /// updating `_last_checkpoint` with an older version. A writer can still overwrite a
+    /// newer hint it has never seen.
     pub(crate) fn try_new_with_checkpoint(&self, checkpoint: ParsedLogPath) -> KernelResult<Self> {
         require!(
             matches!(
@@ -919,12 +923,11 @@ impl LogSegment {
             .listed
             .latest_crc_file
             .take_if(|crc| crc.version < checkpoint_version);
-        // TODO(#839): Once CheckpointWriter exposes the output schema, synthesize a
-        // LastCheckpointHint and thread it through here instead of None. Today the
-        // schema is computed inside checkpoint_data() but not returned. With None, the next
-        // scan will read the checkpoint parquet footer to determine the schema (e.g.
-        // whether stats_parsed or sidecar columns exist).
-        new_log_segment.last_checkpoint_metadata = None;
+        // TODO(#839): Include the output schema in _last_checkpoint once CheckpointWriter
+        // exposes it. Until then, replay on the returned segment reads the Parquet footer.
+        new_log_segment
+            .last_checkpoint_metadata
+            .take_if(|hint| hint.version <= checkpoint_version);
         Ok(new_log_segment)
     }
 

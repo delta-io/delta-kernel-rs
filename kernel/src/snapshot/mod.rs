@@ -2018,10 +2018,10 @@ impl Snapshot {
     ///
     /// If a checkpoint already exists at this version, returns
     /// [`CheckpointWriteResult::AlreadyExists`] with the original snapshot unchanged.
-    /// Otherwise, writes a checkpoint parquet file and the `_last_checkpoint` file and returns
-    /// [`CheckpointWriteResult::Written`] with an updated [`SnapshotRef`] whose log segment
-    /// reflects the new checkpoint. Commits and compaction files subsumed by the checkpoint are
-    /// dropped from the returned snapshot.
+    /// Otherwise, writes the checkpoint and returns [`CheckpointWriteResult::Written`] with
+    /// an updated [`SnapshotRef`]. The returned snapshot drops commits and compaction files
+    /// covered by the checkpoint. Kernel publishes `_last_checkpoint` unless the snapshot
+    /// already observed a newer hint. In that case the returned snapshot keeps the newer hint.
     ///
     /// # Parameters
     /// - `engine`: Engine for data processing and I/O
@@ -2168,7 +2168,7 @@ impl Snapshot {
         );
         // TODO(#3828): Report separate outcome and duration metrics for `_last_checkpoint`
         // publication.
-        writer.finalize(engine, &info.last_checkpoint_stats)?;
+        writer.write_last_checkpoint(engine, &info.last_checkpoint_stats, info.v2_checkpoint)?;
 
         let checkpoint_log_path = ParsedLogPath::new(info.file_meta).ok_or_else(|| {
             KernelError::internal_error("Checkpoint path could not be parsed as a log path")
@@ -4392,6 +4392,63 @@ mod tests {
         let mut new_log_segment = baseline.log_segment().clone();
         mutate(&mut new_log_segment.listed, &new_log_segment.log_root);
         Snapshot::new(new_log_segment, baseline.table_configuration().clone()).unwrap()
+    }
+
+    #[test]
+    fn scheduling_does_not_compare_v1_totals_with_root_size() {
+        // GIVEN: A V1 hint reports total bytes without a separate root size.
+        let table = TestTableBuilder::new()
+            .with_log_state(LogState::with_latest_version(1).with_checkpoint_at([1]))
+            .build()
+            .unwrap();
+        let engine = SyncEngine::new_with_store(table.store().clone());
+        let snapshot = Snapshot::builder_for(table.table_root())
+            .build(&engine)
+            .unwrap();
+        // WHEN: The listed root size changes.
+        let conflicting = snapshot_with_extra_files(&snapshot, |files, _| {
+            files.checkpoint_parts[0].location.size += 1;
+        });
+        // THEN: Scheduling accepts the V1 hint despite the changed listing.
+        let last_checkpoint_hint = conflicting
+            .reader()
+            .get_last_checkpoint_hint(&engine)
+            .unwrap()
+            .unwrap();
+        assert!(last_checkpoint_hint.v2_checkpoint.is_none());
+        assert!(last_checkpoint_hint.size_in_bytes.is_some());
+    }
+
+    #[test]
+    fn last_checkpoint_hint_matches_uuid_by_version_and_filename() {
+        // GIVEN: A snapshot with a UUID checkpoint and a matching hint.
+        let (table_root, _dir) =
+            crate::unit_test_utils::copy_test_table("v2-parquet-sidecars-struct-stats-only")
+                .unwrap();
+        let engine = SyncEngine::new();
+        let snapshot = Snapshot::builder_for(&table_root).build(&engine).unwrap();
+        let reader = snapshot.reader();
+        let mut stored_hint = snapshot.log_segment().checkpoint_hint().unwrap().clone();
+        let last_checkpoint_path = table_root
+            .to_file_path()
+            .unwrap()
+            .join("_delta_log/_last_checkpoint");
+
+        // WHEN: The stored size and part count conflict with the listing.
+        stored_hint.checksum = None;
+        stored_hint.parts = Some(2);
+        stored_hint.v2_checkpoint.as_mut().unwrap().size_in_bytes = Some(0);
+        std::fs::write(&last_checkpoint_path, stored_hint.to_json_bytes()).unwrap();
+
+        // THEN: The getter accepts the same UUID but rejects another at the same version.
+        let matching = reader.get_last_checkpoint_hint(&engine).unwrap();
+        assert_eq!(matching.as_ref(), Some(&stored_hint));
+        stored_hint.v2_checkpoint.as_mut().unwrap().path =
+            ParsedLogPath::new_uuid_parquet_checkpoint(&table_root, stored_hint.version)
+                .unwrap()
+                .filename;
+        std::fs::write(last_checkpoint_path, stored_hint.to_json_bytes()).unwrap();
+        assert!(reader.get_last_checkpoint_hint(&engine).unwrap().is_none());
     }
 
     #[rstest]
