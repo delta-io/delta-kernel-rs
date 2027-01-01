@@ -4,26 +4,29 @@
 use std::iter;
 use std::sync::Arc;
 
+use ::test_utils::get_column;
 use itertools::Itertools as _;
 use rstest::rstest;
 use serde_json::json;
 use url::Url;
 
 use super::get_files_for_scan;
-use crate::arrow::array::{AsArray as _, StringArray};
+use crate::actions::{NUM_RECORDS, STATS_PARSED};
+use crate::arrow::array::{Array as _, AsArray as _, Int64Array, StringArray, StructArray};
 use crate::arrow::datatypes::Int64Type;
+use crate::committer::FileSystemCommitter;
 use crate::content_tree::test_utils::{
     added_data_entry, data_manifest_entry, write_manifest, write_manifest_with_stats, x_full_stats,
     x_stats,
 };
 use crate::content_tree::{ContentTreeNodeEntry, TrackingInfo, TrackingStatus};
-use crate::engine::arrow_data::EngineDataArrowExt as _;
+use crate::engine::arrow_data::{EngineDataArrowExt as _, extract_record_batch};
 use crate::engine::sync::SyncEngine;
 use crate::expressions::{Predicate as Pred, Scalar, col, column_name, lit};
-use crate::scan::{ScanMetadata, StatsOptions};
+use crate::scan::{PhysicalPredicate, ScanMetadata, StatsOptions, StructStats};
 use crate::schema::{SchemaRef, StructType, schema_ref};
 use crate::table_features::ColumnMappingMode;
-use crate::transaction::BASE_ADD_FILES_SCHEMA;
+use crate::transaction::{BASE_ADD_FILES_SCHEMA, UpdateTableOperation};
 use crate::unit_test_utils::adaptive_metadata_fixtures::{
     checkpoint_action_with_root, commit_file_changes, commit_files, commit_root_manifest,
     commit_root_manifest_file, create_adaptive_metadata_table, protocol_and_metadata_lines,
@@ -37,6 +40,12 @@ use crate::unit_test_utils::{
 use crate::{Engine, EngineData, FileMeta, Result, Snapshot, Version};
 
 const TABLE_ROOT: &str = "memory:///";
+const ALL_RECORD_COUNTS: [(&str, Option<u64>); 4] = [
+    ("commit.parquet", Some(1)),
+    ("empty.parquet", Some(0)),
+    ("leaf.parquet", Some(7)),
+    ("root.parquet", Some(5)),
+];
 
 fn table_root() -> Url {
     Url::parse(TABLE_ROOT).unwrap()
@@ -137,6 +146,262 @@ fn scan_reads_leaf_manifests() {
         scan_paths(&engine, snapshot_at(&engine, version)),
         strings(&["l1.parquet", "l2.parquet", "r.parquet"])
     );
+}
+
+#[rstest]
+fn scan_returns_default_json_record_counts_without_structured_stats(
+    #[values(false, true)] with_predicate: bool,
+) {
+    // GIVEN: files in the root, a leaf, and a commit after the checkpoint action.
+    let (engine, _) = setup_adaptive_metadata_table();
+    let version = write_record_count_fixture(&engine, (0, 10));
+
+    // WHEN: scanning with default stats options, with or without a predicate.
+    let metadata = scan_metadata_for(&engine, version, with_predicate, StatsOptions::default());
+
+    // THEN: every file has a JSON record count and no structured stats.
+    assert_eq!(
+        json_record_counts(&metadata),
+        expected_record_counts(&ALL_RECORD_COUNTS)
+    );
+    assert_eq!(struct_record_counts(&metadata), None);
+}
+
+#[rstest]
+fn scan_returns_all_json_and_structured_record_counts(#[values(false, true)] with_predicate: bool) {
+    // GIVEN: files in the root, a leaf, and a commit after the checkpoint action.
+    let (engine, _) = setup_adaptive_metadata_table();
+    let version = write_record_count_fixture(&engine, (0, 10));
+
+    // WHEN: scanning with all stats enabled, with or without a predicate.
+    let metadata = scan_metadata_for(&engine, version, with_predicate, StatsOptions::all());
+
+    // THEN: every file has the same record count in both stats formats.
+    assert_eq!(
+        json_record_counts(&metadata),
+        expected_record_counts(&ALL_RECORD_COUNTS)
+    );
+    assert_eq!(
+        struct_record_counts(&metadata).unwrap(),
+        expected_record_counts(&ALL_RECORD_COUNTS)
+    );
+}
+
+#[rstest]
+fn scan_returns_structured_record_counts_and_commit_json(
+    #[values(false, true)] with_predicate: bool,
+) {
+    // GIVEN: files in the root, a leaf, and a commit after the checkpoint action.
+    let (engine, _) = setup_adaptive_metadata_table();
+    let version = write_record_count_fixture(&engine, (0, 10));
+
+    // WHEN: scanning with structured stats enabled, with or without a predicate.
+    let metadata = scan_metadata_for(&engine, version, with_predicate, StatsOptions::all_struct());
+
+    // THEN: all structured counts and the commit JSON count are present, but tree JSON is absent.
+    assert_eq!(
+        json_record_counts(&metadata),
+        expected_record_counts(&[
+            ("commit.parquet", Some(1)),
+            ("empty.parquet", None),
+            ("leaf.parquet", None),
+            ("root.parquet", None),
+        ])
+    );
+    assert_eq!(
+        struct_record_counts(&metadata).unwrap(),
+        expected_record_counts(&ALL_RECORD_COUNTS)
+    );
+}
+
+#[rstest]
+fn scan_returns_no_stats_when_disabled(#[values(false, true)] with_predicate: bool) {
+    // GIVEN: files in the root, a leaf, and a commit after the checkpoint action.
+    let (engine, _) = setup_adaptive_metadata_table();
+    let version = write_record_count_fixture(&engine, (0, 10));
+
+    // WHEN: scanning with stats disabled, with or without a predicate.
+    let metadata = scan_metadata_for(&engine, version, with_predicate, StatsOptions::none());
+
+    // THEN: no file has JSON or structured stats.
+    assert_eq!(
+        json_record_counts(&metadata),
+        expected_record_counts(&[
+            ("commit.parquet", None),
+            ("empty.parquet", None),
+            ("leaf.parquet", None),
+            ("root.parquet", None),
+        ])
+    );
+    assert_eq!(struct_record_counts(&metadata), None);
+}
+
+#[rstest]
+#[case::json_only(StatsOptions::default())]
+#[case::all_struct(StatsOptions::all_struct())]
+#[case::all(StatsOptions::all())]
+fn scan_keeps_tree_files_when_predicate_columns_have_no_stats(#[case] stats: StatsOptions) {
+    // GIVEN: `delta.dataSkippingNumIndexedCols=0` disables data skipping stats for every column.
+    // Bounds [-10, -2] would prune nonempty files for `id > -1`, hiding tree counts if used.
+    let (engine, _) = setup_adaptive_metadata_table();
+    snapshot_at(&engine, 0)
+        .update_table(UpdateTableOperation::AlterTable, "test", false)
+        .with_table_properties_added([("delta.dataSkippingNumIndexedCols", "0")])
+        .build(&engine)
+        .unwrap()
+        .commit(&engine, &FileSystemCommitter)
+        .unwrap()
+        .unwrap_committed();
+    let version = write_record_count_fixture(&engine, (-10, -2));
+
+    // WHEN: scanning with a predicate that excludes the recorded bounds.
+    let predicate = Arc::new(Pred::gt(col!("id"), lit(-1i64)));
+    let scan = snapshot_at(&engine, version)
+        .scan_builder()
+        .with_predicate(predicate)
+        .with_stats(stats.clone())
+        .build()
+        .unwrap();
+    let metadata = scan
+        .scan_metadata(&engine)
+        .unwrap()
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+
+    // THEN: every file remains, with record counts in the requested stats representations.
+    let structured = *stats.struct_stats() != StructStats::None;
+    let expected_json = if stats.synthesize_json() {
+        expected_record_counts(&ALL_RECORD_COUNTS)
+    } else {
+        expected_record_counts(&[
+            ("commit.parquet", Some(1)),
+            ("empty.parquet", None),
+            ("leaf.parquet", None),
+            ("root.parquet", None),
+        ])
+    };
+    assert_eq!(json_record_counts(&metadata), expected_json);
+    assert_eq!(
+        struct_record_counts(&metadata),
+        structured.then(|| expected_record_counts(&ALL_RECORD_COUNTS))
+    );
+    assert_eq!(
+        scan.state_info.physical_stats_read_schema().is_some(),
+        structured
+    );
+    assert!(matches!(
+        scan.state_info.physical_predicate,
+        PhysicalPredicate::Some(_, _)
+    ));
+}
+
+fn scan_metadata_for(
+    engine: &SyncEngine,
+    version: Version,
+    with_predicate: bool,
+    stats: StatsOptions,
+) -> Vec<ScanMetadata> {
+    let predicate = with_predicate.then(|| Arc::new(Pred::gt(col!("id"), lit(-1i64))));
+    snapshot_at(engine, version)
+        .scan_builder()
+        .with_predicate(predicate)
+        .with_stats(stats)
+        .build()
+        .unwrap()
+        .scan_metadata(engine)
+        .unwrap()
+        .collect::<Result<Vec<_>>>()
+        .unwrap()
+}
+
+/// Writes a tree with a 5-record root file, an empty file, and a leaf manifest containing a
+/// 7-record file, then adds a 1-record commit file after the checkpoint action. Nonempty files
+/// have `id` stats bounded by `[min, max]`; the empty file has null column stats.
+fn write_record_count_fixture(engine: &SyncEngine, (min, max): (i64, i64)) -> Version {
+    let stats_schema = x_full_stats();
+    let leaf_path = "metadata/leaf.parquet";
+    let leaf = write_manifest_with_stats(
+        engine,
+        table_root().join(leaf_path).unwrap(),
+        &[added_data_entry("leaf.parquet", 1, 7, 5, 0)],
+        &stats_schema,
+        vec![x_stats(&stats_schema, &[min, max, 7, 0])],
+    );
+    let mut leaf_entry = data_manifest_entry(leaf_path, leaf.size as i64, TrackingStatus::Added);
+    leaf_entry.record_count = 1;
+    leaf_entry.manifest_info.as_mut().unwrap().added_rows_count = 7;
+    leaf_entry.tracking.first_row_id = Some(5);
+    let entries = [
+        added_data_entry("root.parquet", 1, 5, 0, 0),
+        added_data_entry("empty.parquet", 1, 0, 12, 0),
+        leaf_entry,
+    ];
+    let stats = vec![
+        x_stats(&stats_schema, &[min, max, 5, 0]),
+        Scalar::Null(stats_schema.clone().into()),
+        x_stats(&stats_schema, &[min, max, 7, 0]),
+    ];
+    let root = write_manifest_with_stats(
+        engine,
+        table_root().join("metadata/root.parquet").unwrap(),
+        &entries,
+        &stats_schema,
+        stats,
+    );
+    commit_root_manifest_file(engine, &table_root(), root);
+    let adds = adds_with_id_ranges(engine, &[("commit.parquet", min, max)]);
+    commit_file_changes(engine, &table_root(), Some(adds), &[])
+}
+
+fn expected_record_counts(counts: &[(&str, Option<u64>)]) -> Vec<(String, Option<u64>)> {
+    counts
+        .iter()
+        .map(|(path, count)| (path.to_string(), *count))
+        .collect()
+}
+
+fn json_record_counts(metadata: &[ScanMetadata]) -> Vec<(String, Option<u64>)> {
+    let mut files = Vec::new();
+    for batch in metadata {
+        files = batch
+            .visit_scan_files(files, |files: &mut Vec<_>, file| {
+                files.push((file.path, file.stats.map(|stats| stats.num_records)));
+            })
+            .unwrap();
+    }
+    files.sort();
+    files
+}
+
+fn struct_record_counts(metadata: &[ScanMetadata]) -> Option<Vec<(String, Option<u64>)>> {
+    let first = extract_record_batch(metadata.first()?.scan_files.data()).unwrap();
+    let has_struct_stats = first.column_by_name(STATS_PARSED).is_some();
+    let mut files = Vec::new();
+    for metadata in metadata {
+        let batch = extract_record_batch(metadata.scan_files.data()).unwrap();
+        assert_eq!(
+            batch.column_by_name(STATS_PARSED).is_some(),
+            has_struct_stats
+        );
+        if !has_struct_stats {
+            continue;
+        }
+        let paths = get_column!(batch, "path", StringArray);
+        let stats = get_column!(batch, STATS_PARSED, StructArray);
+        let counts = get_column!(stats, NUM_RECORDS, Int64Array);
+        let selection = metadata.scan_files.selection_vector();
+        for row in 0..batch.num_rows() {
+            if !selection.get(row).copied().unwrap_or(true) {
+                continue;
+            }
+            assert!(paths.is_valid(row));
+            let count = (stats.is_valid(row) && counts.is_valid(row))
+                .then(|| u64::try_from(counts.value(row)).unwrap());
+            files.push((paths.value(row).to_string(), count));
+        }
+    }
+    files.sort();
+    has_struct_stats.then_some(files)
 }
 
 #[test]

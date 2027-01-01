@@ -251,12 +251,15 @@ fn build_data_skipping_schemas(
     let predicate_refs_physical =
         table_configuration.resolve_physical_columns(predicate_column_names_logical, true);
 
-    // A stats schema with only `numRecords` and `tightBounds` (the bookkeeping fields the stats
-    // schema builder always emits) has nothing to prune by. Return `None` in that case so the
-    // caller skips building a `DataSkippingFilter`. `nullCount` is the per-column stats wrapper,
-    // so its presence is the signal that at least one data column survived. The Delta protocol
-    // allows `minValues` / `maxValues` without `nullCount`, but the builder always emits
-    // `nullCount` whenever it emits min/max; this check relies on that implementation property.
+    let emit_struct_stats = match &stats.struct_stats {
+        StructStats::AllIndexed { .. } => true,
+        StructStats::Columns { requested } => !requested.is_empty(),
+        StructStats::None => false,
+    };
+    // Keep file-level stats when structured output is requested, even without data columns.
+    // Otherwise, `nullCount` signals that a column survived and stats can support pruning.
+    // This relies on the builder emitting `nullCount` whenever it emits min/max, although the
+    // Delta protocol also allows min/max without `nullCount`.
     let build_stats_schema = |required: Option<&[ColumnName]>,
                               requested: Option<&[ColumnName]>|
      -> KernelResult<Option<SchemaRef>> {
@@ -272,10 +275,7 @@ fn build_data_skipping_schemas(
         #[cfg(feature = "geo-type-in-dev")]
         let builder = builder.with_geometry_min_max(stats.geometry_min_max);
         let stats_schema = builder.build()?;
-        Ok(stats_schema
-            .field(NULL_COUNT)
-            .is_some()
-            .then_some(stats_schema))
+        Ok((emit_struct_stats || stats_schema.field(NULL_COUNT).is_some()).then_some(stats_schema))
     };
 
     let stats_schema = match (&stats.struct_stats, physical_predicate) {
