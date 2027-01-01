@@ -1176,6 +1176,8 @@ impl Scan {
             stats_schema: physical_stats_read_schema,
             partition_schema: self.state_info.physical_partition_schema.as_deref(),
             trace_stats_projection: true,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            amt_stats: None,
         };
         (checkpoint_schema, options)
     }
@@ -1689,8 +1691,10 @@ impl Scan {
                     self.snapshot.table_root(),
                     COMMIT_READ_SCHEMA.clone(),
                     checkpoint_schema,
-                    checkpoint_options,
-                    amt_stats_request,
+                    CheckpointReadOptions {
+                        amt_stats: amt_stats_request,
+                        ..checkpoint_options
+                    },
                 );
         }
         // Checkpoints already represent reconciled state, so scans project only Add actions. This

@@ -29,7 +29,7 @@ use crate::content_tree::dv_conversion::{
 };
 use crate::content_tree::file_metadata::{CLUSTERING_PROVIDER_TYPE, FileMetadataFieldIds};
 use crate::content_tree::stats::{
-    file_metadata_stats_field, parsed_stats_expression, projected_stats_schema,
+    ManifestLevel, file_metadata_stats_field, parsed_stats_expression, projected_stats_schema,
 };
 use crate::content_tree::{
     AMT_FORMAT_VERSION, COLUMN_FILES, CONTENT_STATS_FIELD_NAME, CONTENT_TYPE, ColumnFile,
@@ -40,7 +40,8 @@ use crate::content_tree::{
     struct_expr_from_schema,
 };
 use crate::engine_data::{
-    EngineData, FilteredEngineData, GetData, RowVisitor, StructList, TypedGetData as _,
+    EngineData, FilteredEngineData, FilteredRowVisitor, GetData, RowIndexIterator, RowVisitor,
+    StructList, TypedGetData as _,
 };
 use crate::expressions::{
     ArrayData, ColumnName, Expression, ExpressionRef, ExpressionStructPatchBuilder, MapData,
@@ -58,7 +59,6 @@ use crate::schema::{
 };
 use crate::table_features::column_mapping_mode;
 use crate::table_properties::COLUMN_MAPPING_MODE;
-use crate::utils::require;
 use crate::{
     Engine, ExpressionEvaluator, FileDataReadResultIterator, FileMeta, KernelError, KernelResult,
     KernelResultIterator, Result,
@@ -67,7 +67,7 @@ use crate::{
 /// Reads the `Add` actions for every live data file in an AMT checkpoint's content tree.
 ///
 /// Reads the root manifest eagerly and returns the `Add` actions of its live `Data` entries and of
-/// every live leaf manifest it references. When `ctx` carries a [`SkippingPredicate`], a leaf
+/// every live leaf manifest it references. When `ctx` reads stats with a skipping predicate, a leaf
 /// manifest whose root entry's `content_stats` rule out the predicate is not read (see
 /// [`StatsRead::leaf_filter`]).
 ///
@@ -85,7 +85,9 @@ use crate::{
 /// # Errors
 /// Returns an error if a manifest cannot be read or holds a malformed or unsupported entry. Leaf
 /// manifest errors may instead surface while iterating, after which every remaining leaf batch
-/// also errors.
+/// also errors. A root `DataManifest` entry whose leaf is skipped is not parsed or checked for a
+/// duplicate location, so whether such a malformed entry fails the read depends on the skipping
+/// predicate.
 pub(crate) fn read_add_actions_from_amt(
     engine: &dyn Engine,
     checkpoint: &CheckpointAction,
@@ -112,12 +114,13 @@ pub(crate) fn read_add_actions_from_amt(
         )?;
     for batch in batches {
         let batch = batch?;
+        root_actions.push(converter.convert(batch.as_ref(), |_| Ok(vec![]))?);
+        // An empty selection vector selects every row, so every leaf is read.
         let keep = match &leaf_filter {
             Some(filter) => filter.apply(batch.as_ref())?,
-            None => vec![true; batch.len()],
+            None => Vec::new(),
         };
-        leaves.visit_batch(batch.as_ref(), keep)?;
-        root_actions.push(converter.convert(batch.as_ref(), |_| Ok(vec![]))?);
+        leaves.visit_rows_of(&FilteredEngineData::try_new(batch, keep)?)?;
     }
     let leaf_actions = LeafToAddActions::try_new(engine, leaves.leaves, ctx, cancellation_token)?;
     Ok(Box::new(
@@ -222,25 +225,30 @@ impl FileMetadataRead {
 }
 
 /// The Delta stats a read emits as `Add.stats_parsed`, converted from each entry's `content_stats`
-/// and `record_count`.
+/// and row count.
 pub(crate) struct StatsRead {
     /// The physical Delta stats schema: the type of `Add.stats_parsed`.
     schema: SchemaRef,
     /// The `content_stats` backing [`Self::schema`] (see [`projected_stats_schema`]), or `None`
     /// when none of its stats are recorded in `content_stats`.
     content_stats: Option<StructType>,
-    /// Evaluates an entry row to its `Add.stats_parsed`.
-    expression: ExpressionRef,
+    /// Evaluates a root manifest entry row to its `Add.stats_parsed`.
+    root_expression: ExpressionRef,
+    /// Evaluates a leaf manifest entry row to its `Add.stats_parsed`. Unlike
+    /// [`Self::root_expression`], it reads no `manifest_info`, which only a `DataManifest` entry
+    /// carries.
+    leaf_expression: ExpressionRef,
     /// The predicate leaf manifests are skipped by, or `None` to read every leaf.
-    skipping: Option<SkippingPredicate>,
+    leaf_skipping: Option<LeafSkippingPredicate>,
 }
 
 /// The Delta stats to read from an AMT checkpoint's content tree as `Add.stats_parsed`, and the
 /// scan predicate to skip the tree's leaf manifests by.
+#[derive(Debug, Clone)]
 pub(crate) struct AmtStatsRequest<'a> {
     /// The physical Delta stats schema: the type of `Add.stats_parsed`.
     schema: &'a StructType,
-    skipping: Option<SkippingPredicate>,
+    leaf_skipping: Option<LeafSkippingPredicate>,
 }
 
 impl<'a> AmtStatsRequest<'a> {
@@ -252,11 +260,14 @@ impl<'a> AmtStatsRequest<'a> {
         predicate: Option<PredicateRef>,
         stats_columns: &HashSet<ColumnName>,
     ) -> Self {
-        let skipping = predicate.map(|predicate| SkippingPredicate {
+        let leaf_skipping = predicate.map(|predicate| LeafSkippingPredicate {
             predicate,
             stats_columns: stats_columns.clone(),
         });
-        Self { schema, skipping }
+        Self {
+            schema,
+            leaf_skipping,
+        }
     }
 
     /// The physical Delta stats schema: the type of `Add.stats_parsed`.
@@ -266,9 +277,10 @@ impl<'a> AmtStatsRequest<'a> {
 }
 
 /// A scan predicate over physical column names, with the physical leaf columns whose stats can
-/// rule out a leaf manifest.
-#[derive(Clone)]
-struct SkippingPredicate {
+/// rule out a leaf manifest. It does not filter the entries of a leaf that is read; those pass
+/// through data skipping during log replay.
+#[derive(Debug, Clone)]
+struct LeafSkippingPredicate {
     predicate: PredicateRef,
     stats_columns: HashSet<ColumnName>,
 }
@@ -302,23 +314,19 @@ impl StatsRead {
     ) -> KernelResult<Self> {
         let schema = request.schema;
         let content_stats = projected_stats_schema(physical_schema, schema)?;
-        let expression = parsed_stats_expression(physical_schema, schema)?;
+        let expression =
+            |level| parsed_stats_expression(physical_schema, schema, level).map(Arc::new);
         Ok(Self {
             schema: Arc::new(schema.clone()),
             content_stats: (content_stats.num_fields() > 0).then_some(content_stats),
-            expression: Arc::new(expression),
-            skipping: request.skipping.clone(),
+            root_expression: expression(ManifestLevel::Root)?,
+            leaf_expression: expression(ManifestLevel::Leaf)?,
+            leaf_skipping: request.leaf_skipping.clone(),
         })
     }
 
     /// Builds the filter deciding which root manifest entries' leaves to read, over root batches of
     /// `root_schema`, or `None` to read every leaf.
-    ///
-    /// The filter converts each root entry's `content_stats` into Delta stats with
-    /// [`Self::expression`], the same conversion that fills `Add.stats_parsed`, and evaluates the
-    /// predicate over them with the Delta [`DataSkippingFilter`]. A `DataManifest` entry's stats
-    /// aggregate those of the leaf's entries, and the Delta V4 metadata RFC requires an aggregate
-    /// to be null when any entry lacks that stat, so they bound every row of the leaf.
     ///
     /// A filter that cannot be built is not an error: skipping is an optimization, and the leaf's
     /// files still pass through data skipping during log replay.
@@ -327,14 +335,19 @@ impl StatsRead {
         engine: &dyn Engine,
         root_schema: SchemaRef,
     ) -> Option<DataSkippingFilter> {
-        let skipping = self.skipping.as_ref()?;
+        let skipping = self.leaf_skipping.as_ref()?;
         // Without `content_stats` every converted stat is null, so no leaf could be ruled out.
         self.content_stats.as_ref()?;
+        // Root entries' `content_stats` go through the same conversion that fills
+        // `Add.stats_parsed`, so the Delta data skipping filter can evaluate them. A
+        // `DataManifest` entry's stats aggregate those of the leaf's entries, and the Delta V4
+        // metadata RFC requires an aggregate to be null when any entry lacks that stat, so they
+        // bound every row of the leaf.
         DataSkippingFilter::new(
             engine,
             Some(skipping.predicate.clone()),
             Some(&self.schema),
-            self.expression.clone(),
+            self.root_expression.clone(),
             // TODO(#3320): pass partition values once the content tree carries them.
             None,
             Arc::new(null_lit(DataType::BOOLEAN)),
@@ -362,8 +375,6 @@ struct LeafRef {
     format_version: i32,
     /// Whether the root entry carries a non-empty `column_files` list: column updates to the leaf.
     has_column_files: bool,
-    /// Whether the root entry's stats rule out every row of the leaf, so it is not read.
-    skipped: bool,
 }
 
 /// The columns [`LeafRef::try_from_getters`] reads, in getter order: the root entry's own fields
@@ -424,7 +435,6 @@ impl LeafRef {
             removed,
             format_version: fields[3].get(row, FORMAT_VERSION)?,
             has_column_files: has_column_files(fields[4].get_struct_list(row, COLUMN_FILES)?)?,
-            skipped: false,
         })
     }
 
@@ -462,12 +472,20 @@ const LEAF_ROW_INDEX_COLUMN: &str = "_row_index";
 struct ManifestKind {
     /// The schema the manifest is read with.
     read_schema: SchemaRef,
+    /// Sources for fields whose derivation depends on the manifest kind.
+    sources: EntryFieldSources,
+    /// Columns the caller of [`EntryConverter::convert`] supplies for row tracking.
+    helpers: SchemaRef,
+}
+
+/// Sources for `Add` fields that differ between root and leaf entries.
+struct EntryFieldSources {
     /// Expression producing `Add.baseRowId`.
     base_row_id: Expression,
     /// Expression producing `Add.defaultRowCommitVersion`.
     default_row_commit_version: Expression,
-    /// Columns the caller of [`EntryConverter::convert`] supplies for row tracking.
-    helpers: SchemaRef,
+    /// Selects the stats expression appropriate to the manifest.
+    level: ManifestLevel,
 }
 
 impl ManifestKind {
@@ -479,17 +497,25 @@ impl ManifestKind {
             read_schema: Arc::new(ContentTreeNodeEntry::to_schema_with_content_stats(
                 content_stats,
             )),
-            base_row_id: col!(TRACKING, FIRST_ROW_ID),
-            default_row_commit_version: col!(TRACKING, SEQUENCE_NUMBER),
+            sources: EntryFieldSources {
+                base_row_id: col!(TRACKING, FIRST_ROW_ID),
+                default_row_commit_version: col!(TRACKING, SEQUENCE_NUMBER),
+                level: ManifestLevel::Root,
+            },
             helpers: schema_ref! {},
         }
     }
 
-    /// A leaf manifest: the root read schema plus the [`LEAF_FILE_PATH_COLUMN`] and
-    /// [`LEAF_ROW_INDEX_COLUMN`] metadata columns that address entries by position. `Add.baseRowId`
+    /// A leaf manifest: the root read schema without `manifest_info`, plus the
+    /// [`LEAF_FILE_PATH_COLUMN`] and [`LEAF_ROW_INDEX_COLUMN`] metadata columns. `Add.baseRowId`
     /// is the `first_row_id` the reader resolves for each entry.
     fn leaf(content_stats: Option<StructType>) -> Self {
-        let entries = ContentTreeNodeEntry::to_schema_with_content_stats(content_stats);
+        let root = ContentTreeNodeEntry::to_schema_with_content_stats(content_stats);
+        let entries = StructType::new_unchecked(
+            root.fields()
+                .filter(|field| field.name() != MANIFEST_INFO)
+                .cloned(),
+        );
         let metadata = [
             StructField::create_metadata_column(
                 LEAF_FILE_PATH_COLUMN,
@@ -502,11 +528,14 @@ impl ManifestKind {
         ];
         Self {
             read_schema: schema_with(&entries, [&StructType::new_unchecked(metadata)]),
-            base_row_id: col!(FIRST_ROW_ID_HELPER),
-            default_row_commit_version: expr!(coalesce(
-                path(TRACKING, SEQUENCE_NUMBER),
-                path(SEQUENCE_NUMBER_HELPER),
-            )),
+            sources: EntryFieldSources {
+                base_row_id: col!(FIRST_ROW_ID_HELPER),
+                default_row_commit_version: expr!(coalesce(
+                    path(TRACKING, SEQUENCE_NUMBER),
+                    path(SEQUENCE_NUMBER_HELPER),
+                )),
+                level: ManifestLevel::Leaf,
+            },
             helpers: LEAF_HELPER_SCHEMA.clone(),
         }
     }
@@ -744,8 +773,8 @@ struct LeafToAddActions {
 }
 
 impl LeafToAddActions {
-    /// Validates and reads the leaves not [skipped](LeafRef::skipped) as [`ManifestKind::leaf`],
-    /// stopping when `cancellation_token` is cancelled.
+    /// Validates and reads the selected leaves as [`ManifestKind::leaf`], stopping when
+    /// `cancellation_token` is cancelled.
     ///
     /// # Errors
     /// Returns an error if two leaves share a location (their batches could not be told apart), if
@@ -769,7 +798,6 @@ impl LeafToAddActions {
         let kind = ManifestKind::leaf(ctx.content_stats());
         let (pending, files): (HashMap<_, _>, Vec<_>) = leaves
             .into_iter()
-            .filter(|leaf| !leaf.skipped)
             .map(|leaf| {
                 leaf.check_readable()?;
                 let location = leaf.file_meta.location.to_string();
@@ -903,11 +931,7 @@ fn make_entry_converter(
     let helper_schema = schema_with(&kind.helpers, [ADD_HELPER_SCHEMA.as_ref()]);
     let evaluator = engine.evaluation_handler().new_expression_evaluator(
         schema_with(&selected_schema, [helper_schema.as_ref()]),
-        Arc::new(build_entry_to_add_expression(
-            ctx,
-            &kind.base_row_id,
-            &kind.default_row_commit_version,
-        )?),
+        Arc::new(build_entry_to_add_expression(ctx, &kind.sources)?),
         DataType::from(ctx.add_schema().as_ref().clone()),
     )?;
     Ok(EntryConverter {
@@ -978,12 +1002,11 @@ fn validate_and_assign_first_row_ids(
 /// Builds the transform mapping a [`ContentTreeNodeEntry`] row to a `{ add: Add }` struct matching
 /// [`ReadContext::add_schema`].
 ///
-/// `ctx` supplies the fields the AMT entry cannot; `base_row_id` and `default_row_commit_version`
-/// supply the row-tracking fields.
+/// `ctx` supplies the fields the AMT entry cannot; `sources` supplies the fields whose derivation
+/// differs between root and leaf entries.
 fn build_entry_to_add_expression(
     ctx: &ReadContext,
-    base_row_id: &Expression,
-    default_row_commit_version: &Expression,
+    sources: &EntryFieldSources,
 ) -> KernelResult<Expression> {
     // TODO(#3320): read partition values from the entry's `partition` tuple once the read path
     // carries a partition spec; the AMT root written by the minimal blind-append path is
@@ -1010,9 +1033,15 @@ fn build_entry_to_add_expression(
             n if n == MODIFICATION_TIME_NAME => lit(ctx.modification_time),
             n if n == DATA_CHANGE_NAME => lit(ctx.data_change),
             n if n == DELETION_VECTOR_NAME => add_deletion_vector_expression(),
-            n if n == BASE_ROW_ID_NAME => base_row_id.clone(),
-            n if n == DEFAULT_ROW_COMMIT_VERSION_NAME => default_row_commit_version.clone(),
-            n if n == STATS_PARSED => ctx.stats.as_ref()?.expression.as_ref().clone(),
+            n if n == BASE_ROW_ID_NAME => sources.base_row_id.clone(),
+            n if n == DEFAULT_ROW_COMMIT_VERSION_NAME => sources.default_row_commit_version.clone(),
+            n if n == STATS_PARSED => {
+                let stats = ctx.stats.as_ref()?;
+                match sources.level {
+                    ManifestLevel::Root => stats.root_expression.as_ref().clone(),
+                    ManifestLevel::Leaf => stats.leaf_expression.as_ref().clone(),
+                }
+            }
             n if n == CLUSTERING_PROVIDER_NAME => ctx.file_metadata.clustering_provider.clone(),
             _ => return None,
         })
@@ -1131,15 +1160,12 @@ impl RowVisitor for AddSelectionVisitor {
 }
 
 /// Collects a [`LeafRef`] for every live `DataManifest` entry of the root-manifest entry batches
-/// it visits, in row order across batches. Non-live `DataManifest` entries and all other entries
-/// are skipped.
+/// it visits, in row order across batches. Deselected rows, whose leaves are skipped, are not
+/// parsed. Non-live `DataManifest` entries and all other entries are skipped too.
 struct LeafRefVisitor<'u> {
     /// The table root URL relative leaf locations resolve against.
     table_root: &'u Url,
     leaves: Vec<LeafRef>,
-    /// The leaf filter output of the batch [`Self::visit_batch`] is visiting, empty otherwise: row
-    /// `i`'s leaf is [skipped](LeafRef::skipped) when `keep[i]` is false.
-    keep: Vec<bool>,
 }
 
 impl<'u> LeafRefVisitor<'u> {
@@ -1147,28 +1173,11 @@ impl<'u> LeafRefVisitor<'u> {
         Self {
             table_root,
             leaves: Vec::new(),
-            keep: Vec::new(),
         }
-    }
-
-    /// Collects the leaves of one root batch, skipping those whose row `keep` deselects.
-    fn visit_batch(&mut self, batch: &dyn EngineData, keep: Vec<bool>) -> KernelResult<()> {
-        require!(
-            keep.len() == batch.len(),
-            KernelError::internal_error(format!(
-                "leaf filter selected {} rows of a root batch of {}",
-                keep.len(),
-                batch.len()
-            ))
-        );
-        self.keep = keep;
-        let result = self.visit_rows_of(batch);
-        self.keep.clear();
-        result
     }
 }
 
-impl RowVisitor for LeafRefVisitor<'_> {
+impl FilteredRowVisitor for LeafRefVisitor<'_> {
     fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
         static NAMES_AND_TYPES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
             let (names, types) = LEAF_REF_COLUMNS.as_ref();
@@ -1179,11 +1188,15 @@ impl RowVisitor for LeafRefVisitor<'_> {
         NAMES_AND_TYPES.as_ref()
     }
 
-    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+    fn visit_filtered<'a>(
+        &mut self,
+        getters: &[&'a dyn GetData<'a>],
+        rows: RowIndexIterator<'_>,
+    ) -> KernelResult<()> {
         // `tracking.status` is the first tracking column; check it before parsing the rest of the
         // row.
         let status_index = tracking_start(getters);
-        for row in 0..row_count {
+        for row in rows {
             let content_type = DataContentType::try_from_repr(getters[0].get(row, CONTENT_TYPE)?)?;
             if content_type != DataContentType::DataManifest {
                 continue;
@@ -1192,11 +1205,7 @@ impl RowVisitor for LeafRefVisitor<'_> {
             if !TrackingStatus::try_from_repr(status)?.is_live() {
                 continue;
             }
-            let mut leaf = LeafRef::try_from_getters(row, &getters[1..], self.table_root)?;
-            let keep = self.keep.get(row).copied().ok_or_else(|| {
-                KernelError::internal_error("LeafRefVisitor visited a row outside `visit_batch`")
-            })?;
-            leaf.skipped = !keep;
+            let leaf = LeafRef::try_from_getters(row, &getters[1..], self.table_root)?;
             self.leaves.push(leaf);
         }
         Ok(())
@@ -1485,7 +1494,17 @@ mod tests {
         let entries = entry_batch(
             engine,
             &[leaf_entry("data.parquet", 1, 10, None, None, None)],
-        );
+        )
+        .try_into_record_batch()
+        .unwrap();
+        let columns: Vec<_> = entries
+            .schema()
+            .fields()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, field)| (field.name() != MANIFEST_INFO).then_some(index))
+            .collect();
+        let entries = ArrowEngineData::new(entries.project(&columns).unwrap());
         let schema = schema_ref! {
             nullable LEAF_FILE_PATH_COLUMN: STRING,
             not_null LEAF_ROW_INDEX_COLUMN: LONG,
@@ -1606,8 +1625,8 @@ mod tests {
         let table_root = Url::parse("memory:///table/").unwrap();
         let mut visitor = LeafRefVisitor::new(&table_root);
         for entries in batches {
-            let batch = entry_batch(&engine, entries);
-            visitor.visit_batch(batch.as_ref(), vec![true; batch.len()])?;
+            let batch = FilteredEngineData::with_all_rows_selected(entry_batch(&engine, entries));
+            visitor.visit_rows_of(&batch)?;
         }
         Ok(visitor.leaves)
     }
@@ -1717,23 +1736,30 @@ mod tests {
         let batch = struct_batch(&engine, &[with_field(&entry.into(), path, value)]);
         let mut visitor = LeafRefVisitor::new(&table_root);
         assert_result_error_with_message(
-            visitor.visit_batch(batch.as_ref(), vec![true; batch.len()]),
+            visitor.visit_rows_of(&FilteredEngineData::with_all_rows_selected(batch)),
             message,
         );
     }
 
+    /// A deselected row's leaf is skipped, so the row is not parsed: its malformed size does not
+    /// fail the visit.
     #[test]
-    fn leaf_ref_visitor_does_not_reuse_selection_outside_visit_batch() {
+    fn leaf_ref_visitor_does_not_parse_deselected_rows() {
         let engine = SyncEngine::new();
         let table_root = Url::parse("memory:///table/").unwrap();
-        let entry = data_manifest_entry("leaf.parquet", 1, TrackingStatus::Existing);
-        let batch = entry_batch(&engine, &[entry]);
+        let entries = [
+            data_manifest_entry("skipped.parquet", -1, TrackingStatus::Added),
+            data_manifest_entry("read.parquet", 1, TrackingStatus::Added),
+        ];
+        let batch = FilteredEngineData::try_new(entry_batch(&engine, &entries), vec![false, true]);
         let mut visitor = LeafRefVisitor::new(&table_root);
-        visitor.visit_batch(batch.as_ref(), vec![false]).unwrap();
-        assert_result_error_with_message(
-            visitor.visit_rows_of(batch.as_ref()),
-            "visited a row outside `visit_batch`",
-        );
+        visitor.visit_rows_of(&batch.unwrap()).unwrap();
+        let locations: Vec<_> = visitor
+            .leaves
+            .iter()
+            .map(|leaf| leaf.file_meta.location.as_str())
+            .collect();
+        assert_eq!(locations, ["memory:///table/read.parquet"]);
     }
 
     // === Manifest read schemas ===
@@ -1748,7 +1774,12 @@ mod tests {
         let leaf_read_schema = ManifestKind::leaf(content_stats).read_schema;
         let leaf: Vec<_> = leaf_read_schema.fields().collect();
         let (entries, metadata) = leaf.split_at(leaf.len() - 2);
-        assert_eq!(entries, root.fields().collect::<Vec<_>>());
+        let root_without_manifest_info: Vec<_> = root
+            .fields()
+            .filter(|field| field.name() != MANIFEST_INFO)
+            .collect();
+        assert_eq!(root_without_manifest_info.len(), root.num_fields() - 1);
+        assert_eq!(entries, root_without_manifest_info);
         let specs: Vec<_> = metadata
             .iter()
             .map(|f| f.get_metadata_column_spec())
@@ -2517,7 +2548,7 @@ mod tests {
         };
 
         // WHEN: the first valid batch succeeds and the next batch triggers the error.
-        assert!(actions.next().unwrap().is_ok());
+        actions.next().unwrap().unwrap();
         let first_error = actions.next().unwrap().err().unwrap();
 
         // THEN: the error poisons all contexts, later batches for both leaves fail, and the
@@ -2784,17 +2815,29 @@ mod tests {
     }
 
     #[rstest]
-    fn leaf_actions_reject_duplicate_locations_including_skipped_leaves(
-        #[values(false, true)] first_skipped: bool,
-        #[values(false, true)] second_skipped: bool,
+    fn leaf_actions_reject_duplicate_locations_only_for_selected_leaves(
+        #[values(false, true)] first_selected: bool,
+        #[values(false, true)] second_selected: bool,
     ) {
+        // GIVEN: two references to the same leaf with independent selections.
         let engine = SyncEngine::in_memory();
         let leaf = write_leaf(&engine, "metadata/leaf.parquet", &[], 5, 100);
-        let mut leaves = collect_leaf_refs(&[&[leaf.clone(), leaf]]).unwrap();
-        leaves[0].skipped = first_skipped;
-        leaves[1].skipped = second_skipped;
-        let result = LeafToAddActions::try_new(&engine, leaves, &read_ctx(), None);
-        assert!(matches!(result, Err(KernelError::InvalidCheckpoint(_))));
+        let batch = entry_batch(&engine, &[leaf.clone(), leaf]);
+        let filtered =
+            FilteredEngineData::try_new(batch, vec![first_selected, second_selected]).unwrap();
+        let table_root = table_root();
+        let mut visitor = LeafRefVisitor::new(&table_root);
+        visitor.visit_rows_of(&filtered).unwrap();
+
+        // WHEN: preparing the selected leaves for reading.
+        let result = LeafToAddActions::try_new(&engine, visitor.leaves, &read_ctx(), None);
+
+        // THEN: duplicate locations are rejected only when both references are selected.
+        if first_selected && second_selected {
+            assert_result_error_with_message(result, "references leaf manifest");
+        } else {
+            assert!(result.is_ok());
+        }
     }
 
     /// Root and leaf entry locations are encoded into `add.path`; a deleted entry's location is
@@ -3900,10 +3943,12 @@ mod tests {
         assert_eq!(stats.content_stats, Some(expected_stats));
     }
 
-    /// Writes a root of two `DataManifest` entries whose `phys_id` stats are `[1, 9]` and
-    /// `[200, 300]`. The first references `low`, which the test never writes; the second
-    /// references a leaf holding `high.parquet` (10 rows, `first_row_id` 1000). With `clustering`
-    /// set, the root also stores it as each entry's `clusteringProvider` value.
+    /// Writes a root of three `DataManifest` entries whose `phys_id` stats are `[200, 300]`,
+    /// `[1, 9]`, and `[200, 300]`. The first is deleted and references a leaf that does not exist,
+    /// so a leaf filter indexed by live entry rather than by row would misplace every later
+    /// decision. The second references `low`, which the test never writes; the third references a
+    /// leaf holding `high.parquet` (10 rows, `first_row_id` 1000). With `clustering` set, the root
+    /// also stores it as each entry's `clusteringProvider` value.
     fn write_root_of_ranged_leaves(
         engine: &dyn Engine,
         low: ContentTreeNodeEntry,
@@ -3916,22 +3961,24 @@ mod tests {
             5,
             1000,
         );
+        let deleted = data_manifest_entry("metadata/deleted.parquet", 1, TrackingStatus::Deleted);
         let (stats_type, stats) = match clustering {
             Some(value) => (
                 content_stats_with_clustering(),
-                [[1, 9, 10, 0], [200, 300, 10, 0]]
+                [[200, 300, 10, 0], [1, 9, 10, 0], [200, 300, 10, 0]]
                     .map(|x| with_clustering_stats(x_stats(&x_full_stats(), &x), value.into()))
                     .into(),
             ),
             None => (
                 x_full_stats(),
-                [[1, 9, 10, 0], [200, 300, 10, 0]]
+                [[200, 300, 10, 0], [1, 9, 10, 0], [200, 300, 10, 0]]
                     .map(|x| x_stats(&x_full_stats(), &x))
                     .into(),
             ),
         };
         let location = table_root().join(ROOT_PATH).unwrap();
-        let root = write_manifest_with_stats(engine, location, &[low, high], &stats_type, stats);
+        let entries = [deleted, low, high];
+        let root = write_manifest_with_stats(engine, location, &entries, &stats_type, stats);
         checkpoint_action_with_root(ROOT_PATH, root.size as i64, 1).unwrap()
     }
 
@@ -3982,16 +4029,18 @@ mod tests {
     }
 
     /// A leaf whose root entry's stats rule out the predicate is never read: here it does not
-    /// exist, so reading it fails. The leaf that is read keeps its row IDs. A mapped file metadata
-    /// field stored in the root's `content_stats` does not change which leaves are skipped.
+    /// exist, so reading it fails. The leaf that is read keeps its row IDs, whether the root is
+    /// read in one batch or one row at a time. A mapped file metadata field stored in the root's
+    /// `content_stats` does not change which leaves are skipped.
     #[rstest]
     #[case::unmapped(no_file_metadata, None)]
     #[case::mapped(clustering_mapping, Some(LIQUID))]
     fn read_add_actions_from_amt_never_reads_skipped_leaves(
+        #[values(ReadShape::AsIs, ReadShape::Split)] shape: ReadShape,
         #[case] file_metadata: fn() -> FileMetadataRead,
         #[case] clustering: Option<&str>,
     ) {
-        let engine = SyncEngine::in_memory();
+        let engine = shaped_engine(shape);
         let checkpoint = write_root_of_ranged_leaves(&engine, missing_leaf(), clustering);
 
         let skipped = read_tree_skipping_with(
@@ -4011,9 +4060,105 @@ mod tests {
         assert_result_error_with_message(read, "metadata/missing.parquet");
     }
 
-    #[test]
-    fn read_add_actions_from_amt_rejects_unreadable_leaf_only_when_not_skipped() {
-        let engine = SyncEngine::in_memory();
+    #[rstest]
+    fn skipped_and_unordered_leaves_preserve_stats_and_row_ids(
+        #[values(ReadShape::Reverse, ReadShape::Interleave)] shape: ReadShape,
+    ) {
+        // GIVEN: one missing leaf ruled out by the predicate and two leaves with distinct stats
+        // and row ID ranges. Each selected leaf contains two batches after reshaping.
+        let engine = shaped_engine(shape);
+        let make_leaf = |path: &str, names: [&str; 2], base_row_id: i64, min: i64| {
+            let entries = names.map(|name| leaf_entry(name, 1, 10, None, None, None));
+            let stats =
+                [min, min + 10].map(|lower| x_stats(&x_full_stats(), &[lower, lower + 9, 10, 0]));
+            let file = write_manifest_with_stats(
+                &engine,
+                table_root().join(path).unwrap(),
+                &entries,
+                &x_full_stats(),
+                stats.into(),
+            );
+            let mut leaf = data_manifest_entry(path, file.size as i64, TrackingStatus::Added);
+            leaf.tracking = parent_tracking(Some(1), Some(5), Some(5), Some(base_row_id));
+            leaf
+        };
+        let a = make_leaf(
+            "metadata/a.parquet",
+            ["a0.parquet", "a1.parquet"],
+            1000,
+            200,
+        );
+        let b = make_leaf(
+            "metadata/b.parquet",
+            ["b0.parquet", "b1.parquet"],
+            9000,
+            300,
+        );
+        let stats = [[1, 9, 10, 0], [200, 219, 20, 0], [300, 319, 20, 0]]
+            .map(|values| x_stats(&x_full_stats(), &values));
+        let root = write_manifest_with_stats(
+            &engine,
+            table_root().join(ROOT_PATH).unwrap(),
+            &[missing_leaf(), a, b],
+            &x_full_stats(),
+            stats.into(),
+        );
+        let checkpoint = checkpoint_action_with_root(ROOT_PATH, root.size as i64, 1).unwrap();
+        let schema = phys_id_stats_schema();
+        let request = skipping_request(&schema, Pred::gt(col!("phys_id"), lit(100i64)), "phys_id");
+        let ctx = ReadContext {
+            stats: Some(StatsRead::try_new(&checkpoint, &request).unwrap()),
+            ..read_ctx()
+        };
+
+        // WHEN: the selected leaves arrive in reverse order or interleaved.
+        let batches = read_tree_with(&engine, &checkpoint, &ctx).unwrap();
+
+        // THEN: each data file keeps its own stats and inherits the correct leaf-local row ID.
+        let mut rows = Vec::new();
+        for batch in batches {
+            let add = batch.column_by_name(ADD_NAME).unwrap().as_struct();
+            let paths = add.column_by_name(PATH_NAME).unwrap().as_string::<i32>();
+            let ids = add
+                .column_by_name(BASE_ROW_ID_NAME)
+                .unwrap()
+                .as_primitive::<Int64Type>();
+            let stats = add.column_by_name(STATS_PARSED).unwrap().as_struct();
+            let counts = stats
+                .column_by_name(NUM_RECORDS)
+                .unwrap()
+                .as_primitive::<Int64Type>();
+            let min = stats.column_by_name(MIN_VALUES).unwrap().as_struct();
+            let min = min
+                .column_by_name("phys_id")
+                .unwrap()
+                .as_primitive::<Int64Type>();
+            for row in 0..batch.num_rows() {
+                rows.push((
+                    paths.value(row).to_owned(),
+                    ids.value(row),
+                    counts.value(row),
+                    min.value(row),
+                ));
+            }
+        }
+        rows.sort();
+        assert_eq!(
+            rows,
+            [
+                ("a0.parquet".into(), 1000, 10, 200),
+                ("a1.parquet".into(), 1010, 10, 210),
+                ("b0.parquet".into(), 9000, 10, 300),
+                ("b1.parquet".into(), 9010, 10, 310),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn read_add_actions_from_amt_rejects_unreadable_leaf_only_when_not_skipped(
+        #[values(ReadShape::AsIs, ReadShape::Split)] shape: ReadShape,
+    ) {
+        let engine = shaped_engine(shape);
         let mut unreadable = missing_leaf();
         unreadable.manifest_info.as_mut().unwrap().format_version = 0;
         let checkpoint = write_root_of_ranged_leaves(&engine, unreadable, None);
