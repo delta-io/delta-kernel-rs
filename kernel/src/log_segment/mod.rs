@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use std::fmt::Display;
-use std::num::NonZero;
+use std::num::{NonZero, NonZeroU64};
 use std::sync::{Arc, LazyLock};
 
 use delta_kernel_derive::internal_api;
@@ -555,6 +555,10 @@ impl LogSegment {
     /// or the latest version when unbounded. Reads `_last_checkpoint` to start listing and
     /// searches older history if the hinted checkpoint is missing or incomplete.
     ///
+    /// Searches backward for a checkpoint in windows of `checkpoint_search_batch_size` versions
+    /// when there is no usable `_last_checkpoint` hint for a target version, or when the hinted
+    /// checkpoint is missing or incomplete and no newer complete checkpoint exists.
+    ///
     /// [`Snapshot`]: crate::snapshot::Snapshot
     ///
     /// Reports metrics: `LogSegmentLoadSuccess` or `LogSegmentLoadFailure`.
@@ -571,6 +575,7 @@ impl LogSegment {
         log_root: Url,
         log_tail: Vec<ParsedLogPath>,
         time_travel_version: impl Into<Option<Version>>,
+        checkpoint_search_batch_size: NonZeroU64,
         metric_context: SnapshotLoadMetricContext,
     ) -> Result<Self> {
         let start = std::time::Instant::now();
@@ -583,6 +588,7 @@ impl LogSegment {
                 log_tail,
                 checkpoint_hint,
                 time_travel_version.into(),
+                checkpoint_search_batch_size,
                 &metric_context,
             )
         };
@@ -612,6 +618,7 @@ impl LogSegment {
         log_tail: Vec<ParsedLogPath>,
         checkpoint_hint: Option<LastCheckpointHint>,
         end_version: Option<Version>,
+        checkpoint_search_batch_size: NonZeroU64,
         metric_context: &SnapshotLoadMetricContext,
     ) -> Result<Self> {
         let (listed_files, target_version, checkpoint_hint) = match (checkpoint_hint, end_version) {
@@ -623,6 +630,7 @@ impl LogSegment {
                     &log_root,
                     log_tail,
                     bound,
+                    checkpoint_search_batch_size,
                     metric_context,
                 )?;
                 (
@@ -634,7 +642,11 @@ impl LogSegment {
             // Case 3: no usable hint and a requested version. Search backward for a checkpoint.
             (hint, Some(end)) => (
                 LogSegmentFiles::list_with_backward_checkpoint_scan(
-                    storage, &log_root, log_tail, end,
+                    storage,
+                    &log_root,
+                    log_tail,
+                    end,
+                    checkpoint_search_batch_size,
                 )?,
                 Some(end),
                 hint,
@@ -669,10 +681,11 @@ impl LogSegment {
             CommitCoverage::Original,
         )
         .map_err(|error| {
-            let KernelError::MissingVersion(missing) = error.without_backtrace() else {
-                return Error::Kernel(error);
+            let missing = match error.without_backtrace() {
+                KernelError::MissingVersion(missing) => missing,
+                KernelError::CommitVersionGap { expected, .. } => expected,
+                _ => return Error::Kernel(error),
             };
-            // MissingVersion is returned only after sorting and checkpoint filtering succeed.
             let commits = &listed_files.ascending_commit_files;
             let (Some(first), Some(last)) = (commits.first(), commits.last()) else {
                 return Error::Kernel(error);
@@ -867,6 +880,10 @@ impl LogSegment {
     /// If the existing `latest_crc_file` is older than the new checkpoint version, it is
     /// cleared to preserve the `LogSegmentFiles` invariant that `latest_crc_file.version >=
     /// checkpoint version`.
+    ///
+    /// The segment retains a newer hint it has already observed so subsequent writes skip
+    /// updating `_last_checkpoint` with an older version. A writer can still overwrite a
+    /// newer hint it has never seen.
     pub(crate) fn try_new_with_checkpoint(&self, checkpoint: ParsedLogPath) -> KernelResult<Self> {
         require!(
             matches!(
@@ -903,12 +920,11 @@ impl LogSegment {
             .listed
             .latest_crc_file
             .take_if(|crc| crc.version < checkpoint_version);
-        // TODO(#839): Once CheckpointWriter exposes the output schema, synthesize a
-        // LastCheckpointHint and thread it through here instead of None. Today the
-        // schema is computed inside checkpoint_data() but not returned. With None, the next
-        // scan will read the checkpoint parquet footer to determine the schema (e.g.
-        // whether stats_parsed or sidecar columns exist).
-        new_log_segment.last_checkpoint_metadata = None;
+        // TODO(#839): Include the output schema in _last_checkpoint once CheckpointWriter
+        // exposes it. Until then, replay on the returned segment reads the Parquet footer.
+        new_log_segment
+            .last_checkpoint_metadata
+            .take_if(|hint| hint.version <= checkpoint_version);
         Ok(new_log_segment)
     }
 
@@ -2559,7 +2575,7 @@ pub(crate) fn validate_commit_files_sorted(commits: &[ParsedLogPath]) -> KernelR
 /// - the first available commit is the requested start -> `Ok`.
 ///
 /// A gap *after* a present start is not handled here -- it surfaces as
-/// [`KernelError::MissingVersion`] during contiguity validation in [`LogSegment::try_new`].
+/// [`KernelError::CommitVersionGap`] during contiguity validation in [`LogSegment::try_new`].
 pub(crate) fn validate_start_version_available(
     start_version: Version,
     first_commit: Option<&ParsedLogPath>,
@@ -2583,7 +2599,10 @@ pub(crate) fn validate_commit_files_contiguous(commits: &[ParsedLogPath]) -> Ker
             )));
         };
         if expected_version != next.version {
-            return Err(KernelError::MissingVersion(expected_version));
+            return Err(KernelError::CommitVersionGap {
+                expected: expected_version,
+                observed: next.version,
+            });
         }
     }
     Ok(())

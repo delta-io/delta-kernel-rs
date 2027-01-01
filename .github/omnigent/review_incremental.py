@@ -3,8 +3,8 @@
 The workflow supplies PR metadata, bot review history and the complete PR change patch. This
 module finds the newest completed, trusted review's base/head marker and checks the GitHub
 comparison from that head to the current head. Small, linear updates use that comparison;
-missing evidence, changed bases, rewritten history and broad or contract-changing edits use the
-complete patch. Callers can also force a full review after a redesign.
+missing evidence, changed merge bases, rewritten history and broad or contract-changing edits use
+the complete patch. Callers can also force a full review after a redesign.
 
 Selection returns a patch and scope instructions without replacing the complete publication
 patch. The publisher stamps the main Conversation comment with the workflow revisions
@@ -14,6 +14,7 @@ lose their coordinates so they remain visible without anchoring to the wrong PR-
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -29,12 +30,31 @@ from review_history import (
     _review_nodes,
 )
 from review_publish import BOT_MARKER, REVISION_MARKER
+from review_scope import merge_base_problem, review_merge_base
 
 _SHA = re.compile(r"[0-9a-f]{40}")
 _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _MAIN_COMMENT = re.compile(
     rf"^{re.escape(BOT_MARKER)}\s*<!-- ai-review-main (\{{[^\n]*\}}) -->"
 )
+_HEADLINE = re.compile(
+    r"\*\*\U0001F6D1 (\d+) Blockers? · \U0001F527 (\d+) Should Fix"
+    r" · \U0001F4A1 (\d+) Nits?\*\*"
+)
+
+
+def metadata_fingerprint(title: str, body: str) -> str:
+    """Return a deterministic SHA-256 digest of the PR title and cleaned description."""
+    payload = json.dumps({"title": title, "body": body}, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def review_has_no_severe_findings(body: str) -> bool:
+    """Return True when a completed review summary reports 0 Blockers and 0 Should Fixes."""
+    if "Publication incomplete:" in body or "Finding counts unavailable." in body:
+        return False
+    counts = _HEADLINE.search(body)
+    return counts is not None and int(counts[1]) == 0 and int(counts[2]) == 0
 
 
 def revision_marker(base: str, head: str) -> str:
@@ -44,11 +64,11 @@ def revision_marker(base: str, head: str) -> str:
     return f"<!-- ai-review-revision base={base} head={head} -->"
 
 
-def latest_reviewed_revision(
+def latest_reviewed_entry(
     history: Any,
     trusted_bot_logins: Collection[str] = DEFAULT_TRUSTED_BOT_LOGINS,
-) -> tuple[str, str] | None:
-    """Return the newest trusted, workflow-stamped base/head pair, or no baseline."""
+) -> tuple[str, str, dict[str, Any], str] | None:
+    """Return the newest trusted, workflow-stamped (base, head, main_metadata, body) entry."""
     entries = []
     for node in _issue_comment_nodes(history):
         if not _is_marked_bot_entry(node, trusted_bot_logins):
@@ -60,10 +80,11 @@ def latest_reviewed_revision(
             metadata = json.loads(match[1])
         except ValueError:
             metadata = None
-        commit = metadata.get("head_sha") if isinstance(metadata, dict) else None
+        meta = metadata if isinstance(metadata, dict) else {}
+        commit = meta.get("head_sha")
         timestamp = node.get("createdAt")
         if isinstance(timestamp, str):
-            entries.append((timestamp, node, commit))
+            entries.append((timestamp, node, commit, meta))
     for node in _review_nodes(history):
         if not _is_marked_bot_entry(node, trusted_bot_logins):
             continue
@@ -71,17 +92,28 @@ def latest_reviewed_revision(
         if not isinstance(timestamp, str):
             continue
         commit = node.get("commit")
-        entries.append((timestamp, node, commit.get("oid") if isinstance(commit, dict) else None))
+        entries.append(
+            (timestamp, node, commit.get("oid") if isinstance(commit, dict) else None, {})
+        )
     if not entries:
         return None
-    _, node, commit = max(entries, key=lambda entry: entry[0])
+    _, node, commit, meta = max(entries, key=lambda entry: entry[0])
     markers = list(REVISION_MARKER.finditer(node["body"]))
     if len(markers) != 1:
         return None
     base, head = markers[0].groups()
     if commit != head:
         return None
-    return base, head
+    return base, head, meta, node["body"]
+
+
+def latest_reviewed_revision(
+    history: Any,
+    trusted_bot_logins: Collection[str] = DEFAULT_TRUSTED_BOT_LOGINS,
+) -> tuple[str, str] | None:
+    """Return the newest trusted, workflow-stamped base/head pair, or no baseline."""
+    entry = latest_reviewed_entry(history, trusted_bot_logins)
+    return (entry[0], entry[1]) if entry is not None else None
 
 
 @dataclass(frozen=True)
@@ -97,12 +129,15 @@ class ReviewSelection:
     file_count: int | None = None
     line_count: int | None = None
     declaration: str | None = None
+    previous_clean: bool = False
 
+
+_MAX_INCREMENTAL_LINES = 500
 
 FULL_REASONS = {
     "explicit_full": "explicit full review requested",
     "no_baseline": "no complete trusted review baseline",
-    "base_changed": "the target base changed",
+    "merge_base_changed": "the review merge base changed",
     "unverified_ancestry": "the reviewed head is not a verified ancestor",
     "nonlinear_history": "the update has merge commits or incomplete commit ancestry",
     "incomplete_files": "the comparison file list is unavailable or may be truncated",
@@ -113,7 +148,7 @@ FULL_REASONS = {
     "dependency_or_wire": "the update changes dependencies or wire contracts",
     "move_or_deletion": "the update moves or removes a file",
     "ambiguous_diff": "the comparison patch is incomplete or inconsistent with its file list",
-    "line_limit": "the update changes more than 200 lines",
+    "line_limit": f"the update changes more than {_MAX_INCREMENTAL_LINES} lines",
     "rust_declaration": "changed text matches a Rust declaration",
 }
 
@@ -126,6 +161,7 @@ def select_review_diff(
     review_base_sha: str | None = None,
     trusted_bot_logins: Collection[str] = DEFAULT_TRUSTED_BOT_LOGINS,
     force_full: bool = False,
+    metadata_hash: str | None = None,
     compare: Callable[[str, str, str, bool], Any] | None = None,
 ) -> ReviewSelection:
     """Select the first applicable mode and record why it was selected.
@@ -143,8 +179,8 @@ def select_review_diff(
     if not isinstance(repository, str) or not _REPOSITORY.fullmatch(repository):
         raise ValueError("invalid PR repository")
 
-    previous = latest_reviewed_revision(history, trusted_bot_logins)
-    previous_head = previous[1] if previous else None
+    entry = latest_reviewed_entry(history, trusted_bot_logins)
+    previous_head = entry[1] if entry else None
 
     def full(reason: str, file_count=None, line_count=None, declaration=None) -> ReviewSelection:
         scope = f"Full PR review ({base}...{head}): {FULL_REASONS[reason]}."
@@ -155,19 +191,35 @@ def select_review_diff(
 
     if force_full:
         return full("explicit_full")
-    if previous is None:
+    if entry is None:
         return full("no_baseline")
-    previous_base, previous_head = previous
+    previous_base, previous_head, previous_meta, previous_body = entry
+    fetch = compare or _compare
     if previous_base != base:
-        return full("base_changed")
+        def comparison_json(tip, revision):
+            return fetch(repository, tip, revision, False)
+
+        problem = merge_base_problem(
+            review_merge_base(previous_base, previous_head, comparison_json),
+            review_merge_base(base, head, comparison_json),
+        )
+        if problem:
+            return full(problem)
     if previous_head == head:
+        if metadata_hash and previous_meta.get("metadata_hash") == metadata_hash:
+            return ReviewSelection(
+                "unchanged", "unchanged_revision_and_metadata", "",
+                "No code or PR title/description changes since the previous review; "
+                "skipping duplicate review.",
+                previous_head,
+                previous_clean=review_has_no_severe_findings(previous_body),
+            )
         return ReviewSelection(
             "metadata_only", "unchanged_revision", "",
             "No code changes since the previous review. Check only the current PR title and "
             "description for material inaccuracies. Do not rediscover unchanged code issues.",
             previous_head,
         )
-    fetch = compare or _compare
     try:
         comparison = fetch(repository, previous_head, head, False)
         if (
@@ -204,7 +256,7 @@ def select_review_diff(
     return ReviewSelection(
         "incremental", "eligible_update", diff,
         (
-            f"Incremental review ({previous_head}..{head}); the PR base remains {base}. "
+            f"Incremental review ({previous_head}..{head}); current review base {base}. "
             "Focus new findings on this update and regressions in its affected callers and dependencies. "
             "Verify prior fixes using current source and review history. Unchanged code is available "
             "through the read-only source tools. Expand source inspection when a changed contract "
@@ -319,7 +371,7 @@ def major_change_reason(
                     break
     if remaining:
         return "ambiguous_diff", None, None
-    if count > 200:
+    if count > _MAX_INCREMENTAL_LINES:
         return "line_limit", count, None
     if declaration:
         return "rust_declaration", count, declaration

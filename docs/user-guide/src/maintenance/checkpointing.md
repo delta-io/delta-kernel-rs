@@ -175,8 +175,9 @@ post-commit pattern that includes writing a CRC file before checkpointing.
 Log compaction aggregates an inclusive range of commit JSON files into a compacted file,
 reducing the number of files Kernel reads when planning scans. Kernel automatically
 selects available compactions for scans that fit the target version and checkpoint boundaries
-when the table does not enable adaptive metadata. Snapshot reconstruction always uses original
-commits and checkpoints. Empty compactions are skipped in favor of the original commits.
+when the table does not enable adaptive metadata. Snapshot reconstruction from a storage listing
+uses original commits and checkpoints. Kernel skips empty compactions discovered through storage
+listing. A snapshot hint can supply an empty compaction for a range with no surviving actions.
 
 Keep the original commits: commit-level APIs such as Change Data Feed and timestamp lookup
 still need them.

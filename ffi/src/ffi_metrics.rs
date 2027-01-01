@@ -790,6 +790,24 @@ pub struct ParquetReadCompleted {
     pub bytes_read: u64,
 }
 
+/// A JSON handler write returned success or an error.
+#[repr(C)]
+pub struct JsonWriteCompleted {
+    pub ctx: MetricContext,
+    pub duration_ns: u64,
+    /// File size on success, including Some(0) for an empty file. None means the write failed.
+    pub bytes_written: OptionalValue<u64>,
+}
+
+/// A Parquet handler write returned success or an error.
+#[repr(C)]
+pub struct ParquetWriteCompleted {
+    pub ctx: MetricContext,
+    pub duration_ns: u64,
+    /// File size on success, including Some(0) for an empty file. None means the write failed.
+    pub bytes_written: OptionalValue<u64>,
+}
+
 /// A scan metadata operation completed. See [`delta_kernel::metrics::ScanMetadataCompleted`] for
 /// field semantics.
 #[repr(C)]
@@ -834,6 +852,32 @@ pub struct StorageCopyCompleted {
     pub duration_ns: u64,
 }
 
+/// A storage metadata lookup completed. `success` records whether the handler returned `Ok`.
+#[repr(C)]
+pub struct StorageHeadCompleted {
+    pub ctx: MetricContext,
+    pub duration_ns: u64,
+    pub success: bool,
+}
+
+/// A storage put completed. `success` records whether the handler returned `Ok`.
+#[repr(C)]
+pub struct StoragePutCompleted {
+    pub ctx: MetricContext,
+    pub duration_ns: u64,
+    pub success: bool,
+    /// Bytes submitted to the handler, including on failure.
+    pub payload_bytes: u64,
+}
+
+/// A storage delete completed. `success` records whether the handler returned `Ok`.
+#[repr(C)]
+pub struct StorageDeleteCompleted {
+    pub ctx: MetricContext,
+    pub duration_ns: u64,
+    pub success: bool,
+}
+
 /// C version of [`delta_kernel::metrics::MetricEvent`]. Passed by value to a callback registered
 /// via [`crate::ffi_tracing::enable_metrics_reporting`].
 ///
@@ -871,6 +915,14 @@ pub enum MetricEvent {
     DeclarativeCheckpointWriteCompleted(DeclarativeCheckpointWriteReport),
     /// Completion of a publish API invocation, including no-ops and errors.
     PublishCompleted(PublishCompleted),
+    /// A storage metadata lookup returned success or an error.
+    StorageHeadCompleted(StorageHeadCompleted),
+    /// A storage write returned success or an error.
+    StoragePutCompleted(StoragePutCompleted),
+    /// A storage deletion returned success or an error.
+    StorageDeleteCompleted(StorageDeleteCompleted),
+    JsonWriteCompleted(JsonWriteCompleted),
+    ParquetWriteCompleted(ParquetWriteCompleted),
 }
 
 fn duration_ns(duration: std::time::Duration) -> u64 {
@@ -1116,6 +1168,24 @@ impl MetricEvent {
                 resolution_mode: (*resolution_mode).into(),
                 duration_ns: duration_ns(*duration),
             }),
+            K::JsonWriteCompleted(kernel::JsonWriteCompleted {
+                ctx,
+                duration,
+                bytes_written,
+            }) => Self::JsonWriteCompleted(JsonWriteCompleted {
+                ctx: ctx.into(),
+                duration_ns: duration_ns(*duration),
+                bytes_written: (*bytes_written).into(),
+            }),
+            K::ParquetWriteCompleted(kernel::ParquetWriteCompleted {
+                ctx,
+                duration,
+                bytes_written,
+            }) => Self::ParquetWriteCompleted(ParquetWriteCompleted {
+                ctx: ctx.into(),
+                duration_ns: duration_ns(*duration),
+                bytes_written: (*bytes_written).into(),
+            }),
             K::JsonReadCompleted(kernel::JsonReadCompleted {
                 ctx,
                 num_files,
@@ -1191,6 +1261,35 @@ impl MetricEvent {
                     duration_ns: duration_ns(*duration),
                 })
             }
+            K::StorageHeadCompleted(kernel::StorageHeadCompleted {
+                ctx,
+                duration,
+                success,
+            }) => Self::StorageHeadCompleted(StorageHeadCompleted {
+                ctx: ctx.into(),
+                duration_ns: duration_ns(*duration),
+                success: *success,
+            }),
+            K::StoragePutCompleted(kernel::StoragePutCompleted {
+                ctx,
+                duration,
+                success,
+                payload_bytes,
+            }) => Self::StoragePutCompleted(StoragePutCompleted {
+                ctx: ctx.into(),
+                duration_ns: duration_ns(*duration),
+                success: *success,
+                payload_bytes: *payload_bytes,
+            }),
+            K::StorageDeleteCompleted(kernel::StorageDeleteCompleted {
+                ctx,
+                duration,
+                success,
+            }) => Self::StorageDeleteCompleted(StorageDeleteCompleted {
+                ctx: ctx.into(),
+                duration_ns: duration_ns(*duration),
+                success: *success,
+            }),
             K::CheckpointWriteSuccess(kernel::CheckpointWriteSuccess {
                 ctx,
                 version,
@@ -1939,6 +2038,95 @@ mod tests {
             };
             assert_eq!(event.resolution_mode, expected_mode);
             assert_eq!(event.duration_ns, expected_duration_ns);
+        });
+    }
+
+    #[rstest]
+    #[case::nonempty(Some(42))]
+    #[case::empty(Some(0))]
+    #[case::failure(None)]
+    fn from_kernel_file_writes_preserve_size_and_outcome(#[case] bytes_written: Option<u64>) {
+        // GIVEN: A successful or failed write with a measured duration.
+        let id = kernel::MetricId::new();
+        let duration = Duration::from_nanos(17);
+
+        // WHEN: The FFI maps each file format to its own event.
+        let json = kernel::MetricEvent::JsonWriteCompleted(kernel::JsonWriteCompleted {
+            ctx: kernel::MetricContext::new(id),
+            duration,
+            bytes_written,
+        });
+        let parquet = kernel::MetricEvent::ParquetWriteCompleted(kernel::ParquetWriteCompleted {
+            ctx: kernel::MetricContext::new(id),
+            duration,
+            bytes_written,
+        });
+
+        // THEN: Both payloads retain the operation ID, duration and success of an empty write.
+        with_ffi_event(&json, |ffi| {
+            let MetricEvent::JsonWriteCompleted(e) = ffi else {
+                panic!("expected JsonWriteCompleted");
+            };
+            assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
+            assert_eq!(e.duration_ns, 17);
+            assert_eq!(e.bytes_written, OptionalValue::from(bytes_written));
+        });
+        with_ffi_event(&parquet, |ffi| {
+            let MetricEvent::ParquetWriteCompleted(e) = ffi else {
+                panic!("expected ParquetWriteCompleted");
+            };
+            assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
+            assert_eq!(e.duration_ns, 17);
+            assert_eq!(e.bytes_written, OptionalValue::from(bytes_written));
+        });
+    }
+
+    #[rstest]
+    fn from_kernel_storage_preserves_outcomes(#[values(false, true)] success: bool) {
+        let id = kernel::MetricId::new();
+        let duration = Duration::from_nanos(17);
+        let head = kernel::MetricEvent::StorageHeadCompleted(kernel::StorageHeadCompleted {
+            ctx: kernel::MetricContext::new(id),
+            duration,
+            success,
+        });
+        with_ffi_event(&head, |ffi| {
+            let MetricEvent::StorageHeadCompleted(e) = ffi else {
+                panic!("expected StorageHeadCompleted");
+            };
+            assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
+            assert_eq!(e.duration_ns, 17);
+            assert_eq!(e.success, success);
+        });
+
+        let delete = kernel::MetricEvent::StorageDeleteCompleted(kernel::StorageDeleteCompleted {
+            ctx: kernel::MetricContext::new(id),
+            duration,
+            success,
+        });
+        with_ffi_event(&delete, |ffi| {
+            let MetricEvent::StorageDeleteCompleted(e) = ffi else {
+                panic!("expected StorageDeleteCompleted");
+            };
+            assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
+            assert_eq!(e.duration_ns, 17);
+            assert_eq!(e.success, success);
+        });
+
+        let event = kernel::MetricEvent::StoragePutCompleted(kernel::StoragePutCompleted {
+            ctx: kernel::MetricContext::new(id),
+            duration,
+            success,
+            payload_bytes: 42,
+        });
+        with_ffi_event(&event, |ffi| {
+            let MetricEvent::StoragePutCompleted(e) = ffi else {
+                panic!("expected StoragePutCompleted");
+            };
+            assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
+            assert_eq!(e.duration_ns, 17);
+            assert_eq!(e.success, success);
+            assert_eq!(e.payload_bytes, 42);
         });
     }
 

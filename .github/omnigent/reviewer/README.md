@@ -10,9 +10,9 @@ Contributor disclosures belong in [`AI_POLICY.md`](../../../AI_POLICY.md).
 
 Post `/review` on a PR, on its own line. It posts findings on changed lines where possible.
 If the last completed review covered B and the head is D, an eligible update reviews B...D.
-Docs also checks the PR text against the full change. The same base and head need only that
-text check. Use `/review full` to force a full code review, even at the same head. See
-[Repeat reviews](#repeat-reviews) for automatic fallbacks.
+Docs also checks the PR text against the full change. With the same head and merge base,
+only edits to the PR text need review. Use `/review full` to force a full code review, even at
+the same head. See [Repeat reviews](#repeat-reviews) for automatic fallbacks.
 
 Automatic reviews run inline when a non-draft PR is opened, reopened or marked ready for review.
 Pushes do not request another review. Comment commands require write-or-higher permission or an
@@ -125,22 +125,34 @@ GitHub App (for example, `delta-kernel-final-review`) with webhooks disabled and
 Read and write**, installed on this repository. Set the Actions variable `FINAL_REVIEW_APP_ID` to
 the App's **client ID**. Create the GitHub Environment `final-review`, restrict its deployment
 branches to the default branch, and store the App's PEM private key there as
-`FINAL_REVIEW_APP_KEY`. Only the `approve` job runs in that Environment. The workflow reuses the AI
-gateway configuration and `AI_REVIEW_ALLOWLIST`. Enable stale approval dismissal in branch
-protection if a new push should invalidate approvals (this repository does not enforce this as it
-breaks the "approval with nits" workflow); code-owner review is still required.
+`FINAL_REVIEW_APP_KEY`. Only the `approve` and `dismiss` jobs run in that Environment. The
+workflow reuses the AI gateway configuration and `AI_REVIEW_ALLOWLIST`. Pushing a new commit
+(`synchronize`) to a PR targeting the default branch automatically dismisses stale approvals from
+this App while leaving human approvals intact (preserving this repository's "approval with nits"
+workflow without enabling global stale approval dismissal in branch protection; if branch
+protection restricts review dismissal, both `github-actions[bot]` and the verdict App must be
+permitted to dismiss). PRs
+targeting non-default branches can still be approved by `/verdict`, but do not get automatic
+push-time dismissal. Code-owner review is still required.
 
 Post `/verdict` on its own line (requires write-or-higher permission or an allowlist entry), or
 dispatch the workflow with `pr` (requires write-or-higher permission). Both fail at once if
-`FINAL_REVIEW_APP_ID` is unset. Run `/review` first if the current head has no completed review. A
-`/verdict` comment runs from the default branch, so it works for PRs that target other branches; a
-manual dispatch must itself run on the default branch.
+`FINAL_REVIEW_APP_ID` is unset. `ai-review.yml` also calls `ai-verdict.yml` automatically whenever
+a review completes with zero Blockers and zero Should Fixes (including incremental,
+`metadata_only`, and `unchanged` reviews); auto-triggered runs stay quiet on withhold and log
+reasons in Actions, while explicit `/verdict` comments and manual dispatches post a PR
+Conversation comment. When neither code nor PR title/description changed since the last completed
+review (`unchanged`), `/review` skips running Omnigent completely and hands straight off to
+`ai-verdict.yml` if the prior review had zero Blockers and zero Should Fixes. Run `/review` first
+if the current head has no completed review. A `/verdict` comment runs from the default branch, so
+it works for PRs that target other branches; a manual dispatch must itself run on the default
+branch.
 
 ```mermaid
 flowchart TD
-    A["/verdict comment or workflow_dispatch"] --> B["authorize: permission or allowlist, App configured"]
-    B --> C["verify (read-only): open non-draft PR with completed AI review on head and base?"]
-    C -->|"no, stacked, or open Blockers / Should Fixes"| R["report: post Not Approved comment"]
+    A["/verdict, workflow_dispatch, or clean ai-review.yml (0 Blockers, 0 Should Fix)"] --> B["authorize: permission/allowlist or caller, App configured"]
+    B --> C["verify (read-only): open non-draft PR with AI review on head and merge base?"]
+    C -->|"no, stacked, or open Blockers / Should Fixes"| R["report: post Not Approved comment (skipped on auto-run)"]
     C -->|yes| D["All review threads resolved?"]
     D -->|no| R
     D -->|yes| E["Tool-free claude -p checks every feedback entry against patch, source, title, description"]
@@ -148,6 +160,9 @@ flowchart TD
     E -->|verified| F["approve (environment final-review): recheck PR and discussion"]
     F -->|changed| G["Job fails"]
     F -->|unchanged| H["App APPROVE pinned to head commit"]
+    P["New commit pushed (synchronize)"] --> Q["check-stale-approval (read-only): any stale Bot APPROVE?"]
+    Q -->|no| S["Skip dismiss"]
+    Q -->|yes| T["dismiss (environment final-review): dismiss only this App's stale APPROVE"]
 ```
 
 | Job | Token and secrets | Responsibility |
@@ -156,24 +171,37 @@ flowchart TD
 | `verify` | Read-only `GITHUB_TOKEN`, gateway key | Run the checks below and emit a fingerprint or a failure comment. |
 | `report` | `pull-requests: write`, no secrets, no checkout | Post the Not Approved Conversation comment. |
 | `approve` | `final-review` Environment App key | Recheck, then submit the approval. |
+| `check-stale-approval` | Read-only `GITHUB_TOKEN`, no secrets | Check on `synchronize` whether any Bot has a stale approval. |
+| `dismiss` | `final-review` Environment App slug + `pull-requests: write` | Dismiss only this App's stale approvals on new commits. |
 
 The `verify` job requires the newest trusted AI review comment for the PR's current head, full
 or incremental, to be complete with zero Blockers and zero Should Fixes; Nits do not block, but
 must be resolved. If `OMNIGENT_BOT_APP_ID` is set, set `OMNIGENT_BOT_LOGIN` to that App's login,
-or verification fails because it cannot recognize the review comment. The review's base must equal
-so a base-branch merge since the review needs a fresh `/review`. A PR whose description declares
-a stack parent that is not yet merged is never approved, whether it targets `main` or the
-parent's branch. A metadata-only `/review` (no code change since the previous review of the same
-head) cannot clear code Blockers or Should Fixes that an earlier review of that head reported;
-run `/review full` for that. Every review thread, including outdated ones, must be resolved.
+or verification fails because it cannot recognize the review comment.
+
+If the base branch has moved since review, the verdict verifies that the reviewed and current
+patches have the same merge base. A changed or unverifiable merge base blocks approval. The
+head and base tips must still stay fixed between verification and approval.
+
+A metadata-only review also needs a completed code review for that head and merge base.
+The verifier checks the latest code review for the head, so a text edit cannot clear a Blocker
+or Should Fix. Use `/review full` to request another code review. Every review thread, including
+outdated ones, must be resolved. A PR with an unmerged stack parent cannot be approved, whether
+it targets `main` or the parent's branch.
 
 A tool-free model then classifies each public conversation comment, review body and inline
 comment, in chronological order, against the PR title and description, the final patch and
-pinned source around inline comments. The AI review's "Out of scope / existing issues" notes are
-not sent to it. Python enforces these checks deterministically:
+pinned source around inline comments. Verdict excludes trusted AI summaries and legacy top-level AI findings from this input.
+Summary counts and revision markers still gate approval, and the complete discussion remains
+part of the approval fingerprint. Python enforces the following checks.
 - A `fixed` decision needs a verbatim whole-line quote from the evidence it names, and
-  feedback on a file line can only be fixed by patch or source evidence, never by the title or
-  description.
+  file feedback needs patch or source evidence. A trusted AI request specifically targeting
+  the PR title or description needs a quote from that field. Metadata-only requests also
+  require PR text evidence.
+- An `answered` decision requires a trusted AI Question and a later human reply in that
+  thread with at least 20 letters or digits. The verifier judges whether the reply answers
+  the question and checks any required change separately. A Question cannot be dismissed
+  as `no_request`.
 - A `withdrawn` decision must cite a strictly later comment by the same reviewer, in the same
   thread for inline comments.
 - A `nit_declined` decision needs a Nit, and a strictly later reply in the same thread with a
@@ -185,18 +213,119 @@ The model still judges whether a comment asks for any fix (`no_request`), whethe
 conversation or review comment asks for a code change or a metadata change, and whether quoted
 code substantively satisfies a request. Conversation comments and review bodies have no
 thread-resolution state, so these judgments are what clear them. Human `CHANGES_REQUESTED`
-reviews and code-owner approvals remain enforced by branch protection. The `approve` job
-rechecks the title, description, discussion and commit, then submits an approval pinned to that
-SHA. Concurrent approvals for one PR are serialized.
+reviews and code-owner approvals remain enforced by branch protection. The `approve` job rechecks the title, description, discussion and commit, submits an approval
+pinned to that SHA, and re-reads the live PR head (self-dismissing the approval and failing the job
+if the head moved or cannot be confirmed). Concurrent approvals for one PR are serialized.
 
-When `verify` withholds approval, `report` posts a comment with the reason and links to each open
-thread or unsubstantiated comment; trusted bot comments of this kind are ignored by later runs.
-An App approval is a point-in-time assessment: a later failed `/verdict` says so in its comment
+The App approval and the explanation for a withheld verdict both show **Eligibility** (PR state
+and stack) and **Review** (AI review, threads and feedback). Both tables start collapsed.
+Verification stops at the first failure. The section heading names the failed check.
+Expand it to see what to do next and which checks did not run. When approval
+is withheld, the Actions summary includes this explanation with links to open threads or
+unverified feedback. Explicit requests also post it in Conversation. Later runs ignore these
+notices from trusted bots.
+
+An App approval is a point-in-time assessment: pushing a new commit dismisses stale App approvals
+on default-branch PRs, whereas a later failed `/verdict` on the same commit says so in its comment
 but does not revoke an earlier approval, so check the latest discussion before merging.
 After fixing what the comment lists, post `/verdict` again. Changed code needs a fresh
 `/review` first.
 Configuration errors, and an `approve`-time recheck that finds the PR or discussion changed, fail
 the job instead of posting a comment. The Actions log records each step.
+
+## Kaptain Kernel Classification
+
+The [rubric](../classifier/rubric.py) assesses the whole change separately from the work
+that remains. A settled change can still require two reviewers. The caller provides the
+evidence, a model function, the author's write access and the number of changed lines.
+No workflow invokes the classifier.
+
+If the change includes golden files, [summarize_tests](../classifier/golden.py) asks for
+a finding per test fragment. Python checks coverage and extracts quotes from the supplied
+lines. The main assessment receives the findings and the remaining patches. Moves between
+tests and production keep the raw patch.
+
+**How does a fresh assessment produce a reviewer count?**
+
+```text
+                                Changed files
+                                      |
+                                      v
+                           golden.summarize_tests
+                    +-----------------+-----------------+
+                    | No golden files                   | Golden files present
+                    v                                   v
+               Raw patches             Test findings + remaining patches
+                    |                                   |
+                    +-----------------+-----------------+
+                                      v
+                         +-------------------------+
+           PR context -->|      rubric.judge       |   No valid answer
+     Citation sources -->| Ask model, check reply  |---> No recommendation
+                         +-------------------------+
+                                      | Validated answer
+                                      v
+                            rubric.policy_inputs
+                                      | Change scores, public API impact,
+                                      | persisted-data flag and security status
+                                      v
+                         +-------------------------+
+  Author write access -->|  policy.recommendation  |<-- Policy settings
+Additions + deletions -->|   max(rule minimums)    |
+                         +-------------------------+
+                                      |
+                                      v
+                             0, 1 or 2 reviewers
+```
+
+Of the fields in `remaining_work`, only `security.status` affects the count. Suppose a settled
+change adds 600 lines of golden output and deletes one. The default policy suggests two reviewers
+for all 601 changed lines, even if the test findings fit in a single sentence.
+
+Complexity measures how many behaviors the reviewer must reason about together. Risk measures
+the consequences of a plausible failure in the changed behavior. Both scores use Kernel examples
+in the rubric. A severe bug in the original code does not automatically make its fix high risk.
+
+The model selects numbered sources from the evidence packet. Python resolves each ID to the
+supplied file or discussion link before saving the answer. Every change score or flag needs a
+file citation. An unknown ID, an empty reason or a discussion-only code citation can trigger
+one correction.
+
+The `remaining_work` rating shares that retry. An otherwise valid settled rating (1) needs
+a correction if confidence is low or medium. For a rating of 2, the readiness check triggers
+a retry only if every blocker and proposed action matches a stock phrase, such as
+"Low confidence in readiness" paired with "Check readiness". A concrete action alongside
+a generic request passes this check.
+
+The retry names the failing fields and rule. It must preserve all change scores, API and
+persistence flags and security status. A second failure or conflicting answers yield no
+recommendation.
+
+Every security assessment must cite a changed file, even when the model identifies no concern.
+A security concern requires human review and raises a numeric remaining-work rating to at least
+3. An unrated assessment must explain which evidence is missing.
+
+### Classification policy
+
+If any row calls for two reviewers, suggest two. If every row allows zero, suggest zero.
+Otherwise, suggest one. Python applies these defaults from [`Policy`](../classifier/policy.py).
+A dash means that row never calls for that count under the defaults.
+
+| Criterion | Possible values | 0 reviewers | 1 reviewer | 2 reviewers |
+| --- | --- | --- | --- | --- |
+| Complexity | 1 (mechanical) to 5 (architectural) | 1 | 2-3 | 4-5 |
+| Risk | 1 (negligible) to 5 (critical) | 1-2 | 3 | 4-5 |
+| Uncertainty about impact | 1 (very low) to 5 (impact unclear) | 1-2 | 3-4 | 5 |
+| Adds a public API | Yes or no | No | Yes | - |
+| Breaks a public API or documented contract | Yes or no | No | - | Yes |
+| Changes persisted data or metadata | Yes or no | No | - | Yes |
+| Security concerns | None, sensitive or uncertain | None | Sensitive or uncertain | - |
+| Change size | Additions + deletions | 0-300 | 301-600 | 601 or more |
+| Author has repository write access | Yes, no or unverified | Yes | No or unverified | - |
+
+The size row uses additions plus deletions before test summaries. A replacement counts
+twice. A pure rename adds zero. Unverified access requires at least one reviewer even if
+the configured minimum for authors without write access is zero.
 
 ## Components
 
@@ -496,10 +625,12 @@ The first match determines the review mode.
 +---------------------------------------------------------------------------------------------+
 | /review full or manual full override? ----------------> full (explicit_full)                |
 | No trusted completed review? -------------------------> full (no_baseline)                  |
-| Different base? --------------------------------------> full (base_changed)                 |
-| Same head? -------------------------------------------> metadata_only (unchanged_revision)  |
+| Base moved and comparison unavailable? ---------------> full (comparison_unavailable)       |
+| Base moved and merge base changed? -------------------> full (merge_base_changed)           |
+| Same head and same title/description hash? -----------> unchanged (skip Omnigent)           |
+| Same head (title/description changed or no hash)? ----> metadata_only (unchanged_revision)  |
 +---------------------------------------------------------------------------------------------+
-                                               | same base, new head
+                                               | new head
                                                v
 +---------------------------------------------------------------------------------------------+
 | UPDATE  /  Compare the last reviewed head with the current head                             |
@@ -508,7 +639,7 @@ The first match determines the review mode.
 | Missing file metadata or more than 20 files? ---------> full                                |
 | Dependency, wire format, rename or removal? ----------> full                                |
 | Ambiguous paths or inconsistent or partial hunks? ----> full (ambiguous_diff)               |
-| More than 200 additions and deletions combined? ------> full (line_limit)                   |
+| More than 500 additions and deletions combined? ------> full (line_limit)                   |
 | Changed .rs line looks like a declaration? -----------> full (rust_declaration)             |
 +---------------------------------------------------------------------------------------------+
                                                | no full-review condition matched
@@ -519,6 +650,11 @@ The first match determines the review mode.
                        | Review the update since the last review.      |
                        +-----------------------------------------------+
 ```
+
+When the effective base moves, the selector compares the merge base of the previous
+base/head pair with that of the current pair. For example, if another PR merges into
+`main` without changing where this PR branched off, a repeat request can skip unchanged
+work, review edited PR text, or consider new commits for incremental review.
 
 A comparison at GitHub's 300-file limit or missing a patch for changed files is incomplete.
 Dependency and wire-format checks cover `Cargo.toml`, `Cargo.lock` and `.proto`.
@@ -577,9 +713,15 @@ Blockers, Should Fixes and Nits in that order, newest first within
 each severity. Unclassified feedback stays separate. Historical locations describe an earlier
 revision. Check current source before treating an issue as fixed or still present.
 
+The history query includes the PR author and inline reply links. For each marked inline
+finding, history can include the latest available PR author reply as untrusted context.
+Replies are clipped to 500 characters and quoted. If the remaining budget cannot fit the
+quoted reply alongside the reserved claim, history omits the whole reply. A finding shown
+without a reply may still have one. A reply alone cannot dismiss a finding.
+
 The Actions summary shows how much history fit once and how many copies went into tasks.
 Compare selected and available counts with the fetch status. GitHub supplies the last 30
-Conversation comments and last 30 reviews, with up to 50 inline comments per review. Missing
+Conversation comments and last 60 reviews, with up to 50 inline comments per review. Missing
 pages can hide findings even when everything fetched fits. If retrieval fails, the review
 uses the full patch and reports that history is unavailable. Neither shortening history nor
 omitting a finding changes the trusted baseline or the publisher's separate lookup for existing
@@ -613,7 +755,7 @@ invalidates the report before publication. The workflow supplies revision IDs an
         |                                                                             |
         | Matching bot discussion? --------------> Reuse its confirmed URL.           |
         | Valid inline location? ----------------> Post on the changed line.          |
-        | No location or explicit rejection? ----> Post in Conversation.              |
+        | No location or explicit rejection? ----> Start a file thread.               |
         | Write outcome unknown? ----------------> Leave delivery unconfirmed.        |
         +-----------------------------------------------------------------------------+
                                                | confirmed links and any posting errors
@@ -635,8 +777,8 @@ invalidates the report before publication. The workflow supplies revision IDs an
 +-------------------------------------------+     +-------------------------------------------+
 ```
 
-A `metadata_only` review reuses the verified base and head. See [Repeat reviews](#repeat-reviews)
-for how the workflow uses that stamp.
+A `metadata_only` review records the current effective base and head.
+See [Repeat reviews](#repeat-reviews) for how the workflow uses that stamp.
 
 | Term | GitHub object and visible location |
 | --- | --- |
@@ -656,7 +798,7 @@ Automatic reviews, `/review` comments and workflow dispatch all use inline publi
 [`finding_publication.py`](../finding_publication.py) creates a main AI review comment, posts or
 reuses each final finding's comment, then updates the main
 comment with confirmed counts and links. [`review_publish.py`](../review_publish.py) formats the
-comment text. Findings without a valid inline location become separate Conversation comments.
+comment text. Findings without a valid line get file-level threads.
 
 When credentials and the reviewed PR head are available, the workflow attempts to create an
 `AI Review Summary` Check Run. It includes all parsed final findings when available.
@@ -690,19 +832,27 @@ a Conversation comment with the same reason and a workflow-run link, unless the 
 
 The workflow attaches each final finding to a changed line when both the PR change patch and
 GitHub PR patch accept that location. That creates an inline review comment.
-Each other finding gets a separate PR Conversation comment, including PR-wide concerns and
-locations GitHub rejects. In `metadata_only`, even a finding that cites a changed line concerns
-the PR text and goes in Conversation. LEFT-side findings use Conversation when the file's two diff
-sections differ. An incremental LEFT line is relative to the previous reviewed head, so it
-always goes in Conversation. The publisher keeps the previous path and line in the discussion
-fingerprint so identical claims on different deleted lines stay distinct. If a later code review
-repeats a finding without a location, the publisher prefers an exact fingerprint match. It can
-also reuse a single previous deletion discussion with the same severity and canonical finding text.
-The Check and Conversation comments label the evidence location when available. Inline comments
-use GitHub's own location. The workflow does not limit the number of inline finding comments.
+The assessment is informational. A request for human input gets its own `Question1`,
+`Question2`, etc. entry in the final findings array. Questions have a separate count and
+link in the summary. All threads must be resolved before Verdict can approve.
+For requests limited to PR text, the orchestrator adds the optional `target` field with
+value `title` or `description`. Verdict reads this from the trusted finding marker.
 
-`finding_publication.py` checks earlier bot comments before posting another copy of a finding.
-An explicitly rejected inline write can fall back to a Conversation comment. A write whose
+For a missing or explicitly rejected line, the publisher opens a file-level review thread
+on the cited changed file. For PR-wide concerns it prefers the first changed file shared
+with the review patch, falling back to the first GitHub diff file. A metadata-only review
+uses file threads. An incremental LEFT line refers to the previous head, so the publisher
+keeps that evidence location in the body and fingerprint. LEFT lines whose patch sections
+differ also use file threads. If no file is available or GitHub rejects the file comment,
+publication remains incomplete.
+
+The publisher reserves exact matches first. For a reworded finding, the orchestrator compares
+the cause and impact against history and can supply a decimal string `prior_comment_id`.
+Python checks that it identifies an unused trusted bot root on this PR with matching severity,
+path and current RIGHT line. This fallback excludes PR text, metadata-only reviews and file
+threads. Without a verified match, normal publication continues. A legacy Conversation finding cannot
+serve as a thread. A unique previous deletion with matching severity and canonical text can
+still match a later unanchored claim. A write whose
 response is lost remains unconfirmed, without an automatic read-back or retry.
 The main comment counts each final finding with a confirmed new or reused comment URL once.
 A comment URL establishes delivery, not correctness. Unconfirmed writes produce an explicit
@@ -721,9 +871,20 @@ the reviewed commit and the layout below. Angle-bracket placeholders stand for g
 hidden bot identifiers are omitted from this example.
 
 ```markdown
-## 🤖 AI Review 🧐
+## AI Review - ❌ Changes required for AI approval
 
-**🛑 2 Blockers · 🔧 1 Should Fix · 💡 2 Nits**
+**🛑 1 Blocker · 🔧 1 Should Fix · 💡 2 Nits**
+
+Fix the blocking findings, then run `/review`.
+
+<details><summary>Key findings</summary>
+
+| Finding | Action | Notes |
+| --- | --- | --- |
+| [Blocker 1](<finding comment URL>) | Fix | <one-line claim> |
+| [Should Fix 1](<finding comment URL>) | Fix | <one-line claim> |
+
+</details>
 
 <details><summary>Overall assessment</summary>
 
@@ -731,26 +892,21 @@ hidden bot identifiers are omitted from this example.
 
 </details>
 
-<details><summary>Key findings</summary>
-
-- **[Blocker 1]** [<one-line claim>](<finding comment URL>)
-- **[Blocker 2]** [<one-line claim>](<finding comment URL>)
-- **[Should Fix 1]** [<one-line claim>](<finding comment URL>)
-
-</details>
-
 <sub>Reviewed `<short SHA>` · [Full AI review → Checks](<PR checks URL>)
 · [Workflow run](<workflow run URL>)</sub>
 ```
 
-`Key findings` links every final Blocker and Should Fix finding, including reused comments.
-It is absent when there are none. Nits count in the headline and have individual comments, but
-no rows in that disclosure. All disclosures start closed. A posting failure can replace the
-count line with `Finding counts unavailable.` and adds an explanation.
+Key findings and Overall assessment start collapsed. The table links Blocker and Should Fix
+findings and Questions, including reused threads.
+Questions ask for an answer. Nits have their own comments and count in the headline. The table
+is omitted when it has no rows. A posting failure replaces counts with `Finding counts unavailable.`
+and an explanation. A review with no Blocker or Should Fix findings directs readers to the
+separate [approval checks](#ai-pr-verdict-verdict). A PR text review also identifies its limited
+scope. Only the App's approval review announces that approval was granted.
 
 ### Individual finding comment format
 
-Inline and Conversation finding comments use the same format. Keep the claim, explanation and
+Line and file review comments use the same format. Keep the claim, explanation and
 suggested fix visible. Reviewer attribution, the reviewed commit and the main-comment link use
 small text above the feedback prompt. Machine-readable IDs such as `ShouldFix1` are displayed as
 labels such as `[Should Fix 1]`.
@@ -800,7 +956,7 @@ and a `REVIEW.md` names it with a placeholder line. The line `${review_rules}` s
 |---|---|---|
 | `${project_guidance}` | Where project rules live, which sources are untrusted, and the limits on convention-only findings | Every subagent |
 | `${review_rules}` | Finding scope, known issues and review history | All roles |
-| `${applying_rules}` | Rule interpretation and citations | Protocol and both maintainer reviewers |
+| `${applying_rules}` | Rule interpretation and citations | Each role that owns numbered rules |
 | `${reviewer_result}` | Final JSON response with findings and coverage gaps | Every first-pass reviewer |
 | `${pr_description}` | PR description accuracy | `docs-reviewer` |
 | `${maintainer}` | The maintainer role and review criteria | Both maintainer reviewers |

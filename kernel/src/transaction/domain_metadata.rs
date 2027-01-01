@@ -6,7 +6,7 @@ use itertools::Itertools;
 use super::{CreateTable, ExecutionMode, Transaction};
 use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX};
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, parse_clustering_columns};
-use crate::error::{DeltaError, KernelError};
+use crate::error::{DeltaError, Error, KernelError};
 use crate::row_tracking::{
     ROW_TRACKING_DOMAIN_NAME, ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata,
 };
@@ -134,20 +134,31 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
             // Check for duplicates
             if !seen_domains.insert(domain) {
-                return Err(KernelError::generic(format!(
+                // TODO(#3421): Remove the legacy Generic source after the error migration.
+                let source = KernelError::generic(format!(
                     "Metadata for domain {domain} already specified in this transaction"
-                ))
-                .into());
+                ));
+                return Err(
+                    DeltaError::duplicate_domain_metadata(domain, Some(Box::new(source))).into(),
+                );
             }
         }
 
         // Validate the dedicated existing-table row-tracking operation with the other domains.
         if self.provided_row_tracking_high_water_mark.is_some() {
             self.validate_system_domain_feature(ROW_TRACKING_DOMAIN_NAME)?;
+            // Defensive check. Create transactions supply system domains, while only update
+            // transactions can set the high-water mark explicitly.
             if !seen_domains.insert(ROW_TRACKING_DOMAIN_NAME) {
-                return Err(KernelError::generic(format!(
+                // TODO(#3421): Remove the legacy Generic source after the error migration.
+                let source = KernelError::generic(format!(
                     "Metadata for domain {ROW_TRACKING_DOMAIN_NAME} already specified in this transaction"
-                )).into());
+                ));
+                return Err(DeltaError::duplicate_domain_metadata(
+                    ROW_TRACKING_DOMAIN_NAME,
+                    Some(Box::new(source)),
+                )
+                .into());
             }
         }
 
@@ -165,10 +176,13 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
             // Check for duplicates (spans both system and user domains)
             if !seen_domains.insert(domain) {
-                return Err(KernelError::generic(format!(
+                // TODO(#3421): Remove the legacy Generic source after the error migration.
+                let source = KernelError::generic(format!(
                     "Metadata for domain {domain} already specified in this transaction"
-                ))
-                .into());
+                ));
+                return Err(
+                    DeltaError::duplicate_domain_metadata(domain, Some(Box::new(source))).into(),
+                );
             }
         }
 
@@ -337,8 +351,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 /// Returns the unique domains, or the caller's error for the first duplicate.
 pub(super) fn validate_unique_domains<'a>(
     domains: impl IntoIterator<Item = &'a str>,
-    duplicate_error: impl FnOnce(&str) -> KernelError,
-) -> KernelResult<HashSet<&'a str>> {
+    duplicate_error: impl FnOnce(&str) -> Error,
+) -> Result<HashSet<&'a str>> {
     let domains = domains.into_iter();
     let mut seen = HashSet::with_capacity(domains.size_hint().0);
     for domain in domains {

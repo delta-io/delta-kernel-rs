@@ -21,7 +21,7 @@ use crate::metrics::{CommitFailureReason, MetricId};
 use crate::path::{LogRoot, ParsedLogPath};
 #[cfg(feature = "declarative-plans")]
 use crate::scan::log_replay::DELETION_VECTOR_NAME;
-use crate::scan::log_replay::STATS_NAME;
+use crate::scan::log_replay::{BASE_ROW_ID_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME, STATS_NAME};
 pub use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, TAGS_NAME};
 use crate::schema::collation_utils::valid_versioned_collation_identifier;
 use crate::schema::void_utils::validate_schema_for_write;
@@ -70,7 +70,9 @@ mod exec_mode;
 mod imperative;
 mod operation;
 #[cfg(test)]
-mod test_utils;
+mod test_fixtures;
+#[cfg(any(test, all(feature = "test-utils", feature = "default-engine-base")))]
+pub mod test_utils;
 pub(crate) use operation::CommitOperation;
 pub use operation::UpdateTableOperation;
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -105,6 +107,9 @@ pub(crate) use manifest_commit_state::ManifestCommitState;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use root_manifest_file::RootManifestFile;
 pub use write_state::{BoundWriteContextBuilder, RowTrackingMetadataColumns, WriteState};
+
+const APPEND_ONLY_ERROR_PREFIX: &str =
+    "Append-only tables cannot remove files or update deletion vectors when data_change is true";
 
 /// Type alias for an iterator of [`EngineData`] results.
 pub(crate) type EngineDataResultIterator = Box<dyn KernelResultIterator<Box<dyn EngineData>>>;
@@ -165,11 +170,13 @@ static ADD_FILE_CLUSTERING_PROVIDER_FIELD: LazyLock<StructField> =
 
 /// Returns the optional staged add-file column names.
 #[cfg(feature = "declarative-plans")]
-pub(crate) fn optional_add_files_field_names() -> [&'static str; 3] {
+pub(crate) fn optional_add_files_field_names() -> [&'static str; 5] {
     [
         ADD_FILE_TAGS_FIELD.name(),
         ADD_FILE_CLUSTERING_PROVIDER_FIELD.name(),
         DELETION_VECTOR_NAME,
+        BASE_ROW_ID_NAME,
+        DEFAULT_ROW_COMMIT_VERSION_NAME,
     ]
 }
 
@@ -201,6 +208,34 @@ fn add_files_schema_with(tags: bool, clustering_provider: bool) -> &'static Sche
         (false, true) => &CLUSTERING_PROVIDER_ADD_FILES_SCHEMA,
         (true, true) => &TAGS_AND_CLUSTERING_PROVIDER_ADD_FILES_SCHEMA,
     }
+}
+
+/// Requires non-null, non-negative `baseRowId` and `defaultRowCommitVersion`.
+/// Callers must verify that row tracking is enabled before invoking this function.
+fn validate_row_tracking_metadata(
+    path: &str,
+    base_row_id: Option<i64>,
+    default_row_commit_version: Option<i64>,
+) -> KernelResult<()> {
+    for (field, value) in [
+        (BASE_ROW_ID_NAME, base_row_id),
+        (DEFAULT_ROW_COMMIT_VERSION_NAME, default_row_commit_version),
+    ] {
+        let value = value.ok_or_else(|| {
+            KernelError::missing_data(format!(
+                "File '{path}' is missing required row-tracking field '{field}' \
+                 when row tracking is enabled"
+            ))
+        })?;
+        require!(
+            value >= 0,
+            KernelError::invalid_transaction_state(format!(
+                "File '{path}' has negative row-tracking field '{field}': {value}; \
+                 {field} must be non-negative"
+            ))
+        );
+    }
+    Ok(())
 }
 
 /// Extend a schema with row tracking columns and return a new SchemaRef.
@@ -314,9 +349,8 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // The snapshot this transaction is based on. None for CREATE TABLE (no pre-existing table).
     // Use `read_snapshot()` to access; it returns an error if None.
     read_snapshot_opt: Option<SnapshotRef>,
-    // The table configuration that this commit will produce. For writes that don't change the
-    // config, this is cloned from the read snapshot; when the config changes (e.g. schema
-    // evolution), it is constructed separately with the new schema/protocol.
+    // The configuration this commit will produce. Protocol and metadata must exactly match the
+    // committed state, retaining the read snapshot's values when their actions are not emitted.
     effective_table_config: TableConfiguration,
     // Whether to emit a Protocol action. True for CREATE TABLE, false otherwise.
     should_emit_protocol: bool,
@@ -533,7 +567,9 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// nullable [`tags`](TAGS_NAME) (`map<string, string>`, with nullable values) and/or
     /// [`clusteringProvider`](CLUSTERING_PROVIDER_NAME) (`string`) columns, in that order.
     /// Each value is copied into the file's Add action. An absent column or null value leaves
-    /// the field unset; batches may differ in which optional columns they include.
+    /// the field unset. Imperative batches may differ in which optional columns they include.
+    /// Declarative relations in one transaction must include the same optional columns. Use null
+    /// for files where an optional value is absent.
     ///
     /// `clusteringProvider` names the clustering implementation that clustered the file. Only an
     /// operation that clusters files, such as an OPTIMIZE that reclusters the table, should set
@@ -644,7 +680,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         self.effective_table_config
             .stats_schema_builder()
             .with_required_physical_columns(self.physical_clustering_columns.as_deref())
-            .with_collation_stats(Some(&collations))
+            .with_collation_stats(&collations)
             .build()
     }
 
@@ -1271,18 +1307,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         self.effective_table_config = table_config;
     }
 
-    /// Performs all pre-commit validations based on configured transaction settings.
-    /// This method does not introspect into staged file-actions (see validate_file_actions
-    /// instead).
+    /// Validates transaction settings and staged inputs before inspecting file actions.
     fn validate_commit(&self) -> Result<()> {
-        // Kernel cannot distinguish Remove actions and DV updates that only delete rows from those
-        // that accompany copied or updated rows, so both require the preservation acknowledgment.
-        if self.staged_data_changes.has_removes() || self.staged_data_changes.has_dv_updates() {
-            self.effective_table_config
-                .validate_feature_support_for_remove()?;
-            self.ensure_row_tracking_preservation_acknowledged()?;
-        }
-
         #[cfg(feature = "check-constraints-in-dev")]
         self.ensure_check_constraints_acknowledged()?;
         self.ensure_generated_columns_acknowledged()?;
@@ -1315,15 +1341,28 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             validate_schema_for_write(&self.effective_table_config.logical_schema())?;
         }
 
+        self.validate_domain_metadata_operations()?;
+        Ok(())
+    }
+
+    /// Checks write restrictions for staged Removes and for DV updates that matched a file.
+    fn validate_removal_dependent_guards(&self, has_matched_dv_updates: bool) -> Result<()> {
+        if !self.staged_data_changes.has_removes() && !has_matched_dv_updates {
+            return Ok(());
+        }
+        // TODO(#4657): Reject data_change=false if a matched DV hides additional rows and the
+        // transaction has no ordinary Add rows to preserve them.
+        self.effective_table_config
+            .validate_feature_support_for_remove()?;
+        // Kernel cannot distinguish pure deletions from removals that accompany copied or updated
+        // rows, so both require the preservation acknowledgment.
+        self.ensure_row_tracking_preservation_acknowledged()?;
+
         // If a data-changing transaction has add files together with remove files or DV updates,
         // block it when CDF is enabled. Kernel cannot discern DML operations. DML operations that
         // update rows require a `cdc` file, but Kernel does not currently support writing CDC
         // files.
-        if !self.is_create_table()
-            && self.staged_data_changes.has_adds()
-            && (self.staged_data_changes.has_removes() || self.staged_data_changes.has_dv_updates())
-            && self.data_change
-        {
+        if !self.is_create_table() && self.staged_data_changes.has_adds() && self.data_change {
             let cdf_enabled = self
                 .effective_table_config
                 .is_feature_enabled(&TableFeature::ChangeDataFeed);
@@ -1337,7 +1376,6 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             );
         }
 
-        self.validate_domain_metadata_operations()?;
         Ok(())
     }
 
@@ -1388,7 +1426,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
     /// Translates a commit response, retaining the transaction on recoverable failures.
     /// File statistics are computed only when the committer reports success. Without statistics,
-    /// the result contains maintenance counts but no post-commit snapshot.
+    /// the post-commit snapshot retains any base CRC without advancing it.
     fn translate_commit_result(
         self,
         commit_response: KernelResult<CommitResponse>,
@@ -1475,47 +1513,66 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         let parsed_commit = ParsedLogPath::parse_commit(file_meta)?;
         let commit_version = parsed_commit.version;
         let post_commit_stats = self.compute_post_commit_stats();
-        let post_commit_snapshot = match crc_delta {
-            Some(crc_delta) => {
-                let snapshot = match &self.read_snapshot_opt {
-                    Some(snap) => snap.new_post_commit(
-                        parsed_commit,
-                        crc_delta,
-                        #[cfg(feature = "adaptive-metadata-in-dev")]
-                        checkpoint_action,
-                    )?,
-                    None => {
-                        let log_root = self
-                            .effective_table_config
-                            .table_root()
-                            .join("_delta_log/")
-                            .map_err(KernelError::from)?;
-                        let log_segment =
-                            LogSegment::new_for_version_zero(log_root, parsed_commit)?;
-                        let crc = crc_delta.into_complete_crc(0).ok_or_else(|| {
-                            KernelError::internal_error(
-                                "CREATE TABLE CRC delta is missing protocol or metadata",
-                            )
-                        })?;
-                        Snapshot::new_with_crc(
-                            log_segment,
-                            self.effective_table_config,
-                            Some(Arc::new(crc)),
-                            true,  /* built_as_latest */
-                            false, /* skipped_new_checkpoints */
-                        )?
-                    }
-                };
-                Some(Arc::new(snapshot))
-            }
-            None => None,
-        };
+        // Snapshot construction is best-effort after a durable commit (see #2717).
+        let post_commit_snapshot = self
+            .build_post_commit_snapshot(
+                parsed_commit,
+                crc_delta,
+                #[cfg(feature = "adaptive-metadata-in-dev")]
+                checkpoint_action,
+            )
+            .map(Arc::new)
+            .inspect_err(|error| {
+                tracing::warn!(%error, commit_version, "Failed to build post-commit snapshot");
+            })
+            .ok();
 
         Ok(CommittedTransaction {
             commit_version,
             post_commit_stats,
             post_commit_snapshot,
         })
+    }
+
+    fn build_post_commit_snapshot(
+        self,
+        parsed_commit: ParsedLogPath,
+        crc_delta: Option<CrcDelta>,
+        #[cfg(feature = "adaptive-metadata-in-dev")] checkpoint_action: Option<CheckpointAction>,
+    ) -> Result<Snapshot> {
+        match &self.read_snapshot_opt {
+            Some(snapshot) => snapshot.new_post_commit(
+                parsed_commit,
+                &self.effective_table_config,
+                crc_delta,
+                #[cfg(feature = "adaptive-metadata-in-dev")]
+                checkpoint_action,
+            ),
+            None => {
+                let log_root = self
+                    .effective_table_config
+                    .table_root()
+                    .join("_delta_log/")
+                    .map_err(KernelError::from)?;
+                let log_segment = LogSegment::new_for_version_zero(log_root, parsed_commit)?;
+                let crc = crc_delta
+                    .map(|delta| {
+                        delta.into_complete_crc(0).ok_or_else(|| {
+                            KernelError::internal_error(
+                                "CREATE TABLE CRC delta is missing protocol or metadata",
+                            )
+                        })
+                    })
+                    .transpose()?;
+                Snapshot::new_with_crc(
+                    log_segment,
+                    self.effective_table_config,
+                    crc.map(Arc::new),
+                    true,  /* built_as_latest */
+                    false, /* skipped_new_checkpoints */
+                )
+            }
+        }
     }
 
     fn compute_post_commit_stats(&self) -> PostCommitStats {
@@ -1614,7 +1671,7 @@ pub struct PostCommitStats {
 ///
 /// The commit result can be one of the following:
 /// - [`CommitResult::Committed`]: the transaction was successfully committed. [PostCommitStats] and
-///   in the future a post-commit snapshot can be obtained from the committed transaction.
+///   a post-commit snapshot can be obtained from the committed transaction.
 /// - [`CommitResult::Conflicted`]: the transaction conflicted with an existing version. This
 ///   transcation must be rebased before retrying. (currently no rebase APIs exist, caller must
 ///   create new txn)
@@ -1667,9 +1724,8 @@ impl<STATE: std::fmt::Debug, MODE: ExecutionMode> CommitResult<STATE, MODE> {
     }
 }
 
-/// This is the result of a successfully committed [Transaction]. One can retrieve the
-/// [post_commit_stats], [commit version], and optionally the [post-commit snapshot] from this
-/// struct.
+/// The result of a successfully committed [Transaction], including [post_commit_stats],
+/// the [commit version], and a [post-commit snapshot] when snapshot construction succeeds.
 ///
 /// [post_commit_stats]: Self::post_commit_stats
 /// [commit version]: Self::commit_version
@@ -1680,10 +1736,7 @@ pub struct CommittedTransaction {
     commit_version: Version,
     /// The [`PostCommitStats`] for this transaction.
     post_commit_stats: PostCommitStats,
-    /// The [`SnapshotRef`] of the table after this transaction was committed.
-    ///
-    /// This is optional to allow incremental development of new features (e.g., table creation,
-    /// transaction retries) without blocking on implementing post-commit snapshot support.
+    /// The post-commit snapshot, or `None` if snapshot construction failed.
     post_commit_snapshot: Option<SnapshotRef>,
 }
 
@@ -1698,7 +1751,10 @@ impl CommittedTransaction {
         &self.post_commit_stats
     }
 
-    /// The [`SnapshotRef`] of the table after this transaction was committed.
+    /// Returns the post-commit snapshot, or `None` if snapshot construction failed.
+    ///
+    /// The transaction is committed in either case. If no snapshot is available, load one with
+    /// [`Snapshot::builder_for`] at [`Self::commit_version`].
     pub fn post_commit_snapshot(&self) -> Option<&SnapshotRef> {
         self.post_commit_snapshot.as_ref()
     }
@@ -1749,7 +1805,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
 
-    use ::test_utils::get_column;
+    use ::test_utils::{get_column, test_all_txn_modes};
     use rstest::rstest;
     use rstest_reuse::apply;
     use url::Url;
@@ -1783,11 +1839,10 @@ mod tests {
     use crate::table_properties::{ENABLE_CHANGE_DATA_FEED, ENABLE_ROW_TRACKING};
     use crate::transaction::create_table::create_table;
     use crate::transaction::data_layout::DataLayout;
-    use crate::transaction::exec_mode::StagedDataChanges;
-    use crate::transaction::test_utils::{
-        FailingCommitter, TransactionTestHelper, add_dummy_file as stage_dummy_file,
-        dummy_add_file, test_all_txn_modes,
+    use crate::transaction::test_fixtures::{
+        FailingCommitter, add_dummy_file as stage_dummy_file, commit_and_reload, dummy_add_file,
     };
+    use crate::transaction::test_utils::TransactionTestHelper;
     use crate::unit_test_utils::{
         CapturingReporter, MockProtocolBuilder, MockTableConfigurationBuilder,
         assert_result_error_with_message, copy_test_table, create_valid_add_file_batch,
@@ -1801,6 +1856,39 @@ mod tests {
     use crate::{
         Error, EvaluationHandler, Expression, KernelError, KernelResultIterator, Result, Snapshot,
     };
+
+    #[rstest]
+    #[case::present(Some(10), Some(2), None)]
+    #[case::zero(Some(0), Some(0), None)]
+    #[case::missing_base_row_id(None, Some(2), Some("baseRowId"))]
+    #[case::missing_default_row_commit_version(Some(10), None, Some("defaultRowCommitVersion"))]
+    #[case::missing_both(None, None, Some("baseRowId"))]
+    #[case::negative_base_row_id(Some(-1), Some(2), Some("baseRowId must be non-negative"))]
+    #[case::negative_default_row_commit_version(
+        Some(10),
+        Some(-1),
+        Some("defaultRowCommitVersion must be non-negative"),
+    )]
+    fn row_tracking_metadata_requires_both_non_negative_fields(
+        #[case] base_row_id: Option<i64>,
+        #[case] default_row_commit_version: Option<i64>,
+        #[case] expected_error: Option<&str>,
+    ) {
+        let result =
+            validate_row_tracking_metadata("file.parquet", base_row_id, default_row_commit_version);
+        if let Some(expected_error) = expected_error {
+            let error = result.unwrap_err();
+            let missing = base_row_id.is_none() || default_row_commit_version.is_none();
+            let message = match error.without_backtrace() {
+                KernelError::MissingData(message) if missing => message,
+                KernelError::InvalidTransactionState(message) if !missing => message,
+                _ => panic!("Unexpected row-tracking error: {error}"),
+            };
+            assert!(message.contains(expected_error), "{message}");
+        } else {
+            result.unwrap();
+        }
+    }
 
     #[rstest]
     fn transaction_constructor_initializes_all_defaults(
@@ -2327,7 +2415,7 @@ mod tests {
             let collations = BTreeMap::from([("ICU.en_US.72".to_owned(), txn.stats_columns())]);
             txn.effective_table_config
                 .stats_schema_builder()
-                .with_collation_stats(Some(&collations))
+                .with_collation_stats(&collations)
                 .build()?
         } else {
             txn.stats_schema_with_collations(&["ICU.en_US.72".into()])?
@@ -2445,8 +2533,7 @@ mod tests {
             })?;
 
         // WHEN: Each schema change commits and its table version is reloaded.
-        let snapshot =
-            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
+        let snapshot = commit_and_reload(&helper, txn, engine.as_ref(), &state)?;
         assert!(snapshot.schema().contains("first_column"));
 
         let txn = helper.build_txn(
@@ -2455,8 +2542,7 @@ mod tests {
                 .add_column(StructField::nullable("second_column", DataType::STRING)),
             engine.as_ref(),
         )?;
-        let snapshot =
-            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
+        let snapshot = commit_and_reload(&helper, txn, engine.as_ref(), &state)?;
 
         // THEN: Both added columns persist in the order they were introduced.
         let schema = snapshot.schema();
@@ -2490,8 +2576,7 @@ mod tests {
             engine.as_ref(),
         )?;
         // WHEN: The table is created and the ID is changed to nullable.
-        let snapshot =
-            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
+        let snapshot = commit_and_reload(&helper, txn, engine.as_ref(), &state)?;
 
         let txn = helper.build_txn(
             snapshot
@@ -2499,8 +2584,7 @@ mod tests {
                 .set_nullable(column_name!("id")),
             engine.as_ref(),
         )?;
-        let snapshot =
-            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
+        let snapshot = commit_and_reload(&helper, txn, engine.as_ref(), &state)?;
 
         // THEN: Both columns are nullable in the committed table state.
         assert!(snapshot.schema().field("id").unwrap().is_nullable());
@@ -2527,8 +2611,7 @@ mod tests {
                     )
             })?;
         // WHEN: The schema changes commit and the new table version is reloaded.
-        let snapshot =
-            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
+        let snapshot = commit_and_reload(&helper, txn, engine.as_ref(), &state)?;
 
         // THEN: The nested field retains its type and nullability.
         let schema = snapshot.schema();
@@ -2557,8 +2640,7 @@ mod tests {
         stage_dummy_file(&helper, &mut txn, &state)?;
 
         // WHEN: The schema and staged file commit together.
-        let snapshot =
-            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
+        let snapshot = commit_and_reload(&helper, txn, engine.as_ref(), &state)?;
 
         // THEN: The committed schema contains the added field.
         assert!(snapshot.schema().contains("fresh_column"));
@@ -3193,7 +3275,7 @@ mod tests {
         // Since we staged a DV update (with no files matched), the transaction bypasses
         // row-tracking + CDF checks and does not require explicit row tracking acknowledgement.
         assert!(txn.has_data_file_actions());
-        assert!(!txn.staged_data_changes.has_dv_updates());
+        assert_eq!(txn.staged_data_changes.num_dv_updates, 0);
         txn.effective_table_config = MockTableConfigurationBuilder::new()
             .with_protocol(
                 MockProtocolBuilder::new()
@@ -3204,6 +3286,7 @@ mod tests {
             .build();
         add_dummy_file(&mut txn);
         txn.validate_commit()?;
+        txn.validate_removal_dependent_guards(txn.staged_data_changes.num_dv_updates > 0)?;
 
         // Blind append validations only consider staged DV updates (not whether any selection
         // vector actually matched), so a blind append is still disallowed.
@@ -4098,15 +4181,25 @@ mod tests {
     }
 
     #[rstest]
-    #[case::commit("00000000000000000042.json", Some(42))]
-    #[case::invalid_path("invalid.json", None)]
-    #[case::checkpoint("00000000000000000042.checkpoint.parquet", None)]
-    fn commits_without_file_stats_use_committer_metadata(
+    #[case::commit("00000000000000000001.json", Ok((1, true)))]
+    #[case::staged_commit(
+        "_staged_commits/00000000000000000001.550e8400-e29b-41d4-a716-446655440000.json",
+        Ok((1, true))
+    )]
+    #[case::nonconsecutive_commit("00000000000000000042.json", Ok((42, false)))]
+    #[case::invalid_path("invalid.json", Err("Invalid log path"))]
+    #[case::checkpoint(
+        "00000000000000000042.checkpoint.parquet",
+        Err("Expected a commit path")
+    )]
+    fn commits_use_committer_metadata(
         #[case] filename: &str,
-        #[case] expected_version: Option<Version>,
+        #[case] expected: std::result::Result<(Version, bool), &str>,
+        #[values(false, true)] with_crc_delta: bool,
     ) -> Result<()> {
-        // GIVEN: A committer returns metadata without file statistics for a post-commit snapshot.
+        // GIVEN: A committer returns metadata and an optional CRC delta is available.
         let (_engine, txn, _tempdir) = create_existing_table_txn()?;
+        let expected_stats = txn.compute_post_commit_stats();
         let file_meta = FileMeta {
             location: txn
                 .effective_table_config
@@ -4116,22 +4209,47 @@ mod tests {
             last_modified: 0,
             size: 0,
         };
+        let expected_location = file_meta.location.clone();
 
-        // WHEN: Commit metadata is translated without constructing a snapshot.
+        // WHEN: The successful commit response is translated into a committed transaction.
         let result = txn.into_committed(
             file_meta,
-            None,
+            with_crc_delta.then(CrcDelta::default),
             #[cfg(feature = "adaptive-metadata-in-dev")]
             None,
         );
 
-        // THEN: Valid commit paths determine the version; invalid or non-commit paths fail.
-        if let Some(expected_version) = expected_version {
-            let committed = result?;
-            assert_eq!(committed.commit_version(), expected_version);
-            assert!(committed.post_commit_snapshot().is_none());
-        } else {
-            assert!(result.is_err());
+        // THEN: Valid commit paths preserve success even when a version gap prevents a snapshot.
+        match expected {
+            Ok((expected_version, expect_snapshot)) => {
+                let committed = result?;
+                assert_eq!(committed.commit_version(), expected_version);
+                assert_eq!(
+                    committed.post_commit_stats().commits_since_checkpoint,
+                    expected_stats.commits_since_checkpoint,
+                );
+                assert_eq!(
+                    committed.post_commit_stats().commits_since_log_compaction,
+                    expected_stats.commits_since_log_compaction,
+                );
+                assert_eq!(committed.post_commit_snapshot().is_some(), expect_snapshot);
+                if let Some(snapshot) = committed.post_commit_snapshot() {
+                    assert_eq!(snapshot.version(), expected_version);
+                    assert!(snapshot.is_built_as_latest());
+                    assert_eq!(
+                        snapshot
+                            .log_segment()
+                            .listed
+                            .latest_commit_file
+                            .as_ref()
+                            .unwrap()
+                            .location
+                            .location,
+                        expected_location,
+                    );
+                }
+            }
+            Err(message) => assert_result_error_with_message(result, message),
         }
         Ok(())
     }

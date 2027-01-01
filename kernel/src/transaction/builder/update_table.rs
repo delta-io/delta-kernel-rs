@@ -175,10 +175,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// - Drop and rename columns, except protected columns. A rename keeps the physical name, so
     ///   old data files still read.
     /// - Make a field, an array element, or a map value nullable.
+    /// - Change comments and other metadata that Delta does not manage, and remove
+    ///   `CURRENT_DEFAULT` values.
     /// - Reorder fields.
-    ///
-    /// A field that stays must have the same metadata as in the current schema, for example the
-    /// same comment, default value, and `delta.typeChanges`.
     ///
     /// # New fields
     ///
@@ -191,6 +190,14 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// A new field, and each field nested in it, cannot have defaults, generation expressions,
     /// identity, invariants, nested IDs, or `delta.typeChanges`.
+    ///
+    /// # Delta-managed metadata
+    ///
+    /// On a field that stays, the target can omit Delta-managed metadata or give the current
+    /// value. Examples are `delta.typeChanges`, identity, `EXISTS_DEFAULT`, and
+    /// `__CHAR_VARCHAR_TYPE_STRING`. Kernel keeps the current value, and a different value fails.
+    /// On a renamed field, the `__COLLATIONS` paths use the new name, so omit them or give them
+    /// with the new name.
     ///
     /// # Protected columns
     ///
@@ -205,9 +212,14 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// # Temporary limitations
     ///
     /// - Type changes are rejected.
-    /// - A column with collations cannot be renamed.
+    /// - New or changed default values are rejected, because tables with `allowColumnDefaults` do
+    ///   not support schema changes yet.
     /// - Drops and renames are rejected on tables with CHECK constraints, because Kernel cannot
     ///   check the constraint expressions.
+    /// - A column with `__CHAR_VARCHAR_COLLATIONS` cannot be renamed, because Delta does not define
+    ///   the format of its paths.
+    /// - A column with `__CHAR_VARCHAR_TYPE_STRING` cannot change the names or types of its nested
+    ///   fields, because the annotation contains them.
     ///
     /// # Table feature limitations
     ///
@@ -403,7 +415,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
 
     /// Validates the builder and returns the canonicalized property additions that the retention
     /// check ran against.
-    fn validate(&self) -> KernelResult<HashMap<String, String>> {
+    fn validate(&self) -> Result<HashMap<String, String>> {
         let operation = &self.local_state.operation;
         operation
             .validate()
@@ -412,38 +424,45 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
             if !self.local_state.has_metadata_changes() {
                 return Err(KernelError::invalid_transaction_state(
                     "ALTER TABLE requires at least one table change",
-                ));
+                )
+                .into());
             }
             if self.local_state.is_blind_append {
                 return Err(KernelError::invalid_transaction_state(
                     "ALTER TABLE cannot be marked as a blind append",
-                ));
+                )
+                .into());
             }
             if self.common_state.data_change {
                 return Err(KernelError::invalid_transaction_state(
                     "ALTER TABLE requires data_change to be false",
-                ));
+                )
+                .into());
             }
         }
         if self.local_state.is_blind_append && !self.common_state.data_change {
             return Err(KernelError::invalid_transaction_state(
                 "blind append requires data_change to be true",
-            ));
+            )
+            .into());
         }
         if self.local_state.target_schema.is_some() && self.local_state.schema_changes.is_some() {
             return Err(KernelError::invalid_transaction_state(
                 "with_schema cannot be combined with incremental schema changes",
-            ));
+            )
+            .into());
         }
         if self.local_state.is_blind_append && self.local_state.has_schema_changes() {
             return Err(KernelError::invalid_transaction_state(
                 "blind append cannot include schema changes",
-            ));
+            )
+            .into());
         }
         if self.local_state.is_blind_append && self.local_state.has_property_changes() {
             return Err(KernelError::invalid_transaction_state(
                 "blind append cannot include property changes",
-            ));
+            )
+            .into());
         }
         validate_properties_removed_keys(&self.local_state.properties_removed)?;
         // Overlap check needs canonical add keys (`DELTA.checkpointInterval` vs remove of
@@ -467,6 +486,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
                 KernelError::invalid_transaction_state(format!(
                     "domain metadata '{domain}' is removed more than once"
                 ))
+                .into()
             },
         )?;
         for metadata in &self.common_state.domain_metadata_additions {
@@ -474,7 +494,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
             if removals.contains(domain) {
                 return Err(KernelError::invalid_transaction_state(format!(
                     "domain metadata '{domain}' cannot be added and removed in one transaction"
-                )));
+                ))
+                .into());
             }
         }
         // Duplicate additions are validated by the shared builder state.
@@ -576,7 +597,13 @@ fn try_new_update_table<MODE: ExecutionMode>(
                     &read_snapshot.table_configuration().logical_schema(),
                     &evolved.logical_schema(),
                 );
-            evolved
+            if has_target_schema_changes {
+                evolved
+            } else {
+                // Schema evolution can rewrite metadata even when the logical schema is unchanged.
+                // Preserve the stored values when no schema change will be committed.
+                effective_table_config
+            }
         }
         None => effective_table_config,
     };
@@ -762,7 +789,9 @@ mod tests {
 
     use rstest::rstest;
     use rstest_reuse::{apply, template};
+    use serde_json::json;
     use tempfile::TempDir;
+    use test_utils::{add_commit, test_all_txn_modes};
 
     use crate::arrow::array::{ArrayRef, Int32Array, StringArray};
     use crate::arrow::datatypes::Schema as ArrowSchema;
@@ -774,6 +803,7 @@ mod tests {
     #[cfg(feature = "adaptive-metadata-in-dev")]
     use crate::expressions::ColumnName;
     use crate::expressions::column_name;
+    use crate::object_store::memory::InMemory;
     use crate::schema::{DataType, StructField, schema_ref};
     use crate::snapshot::Snapshot;
     use crate::table_features::TableFeature;
@@ -782,7 +812,8 @@ mod tests {
         LOG_RETENTION_DURATION,
     };
     use crate::transaction::create_table::create_table;
-    use crate::transaction::test_utils::{TransactionTestHelper, test_all_txn_modes};
+    use crate::transaction::test_fixtures::commit_and_reload;
+    use crate::transaction::test_utils::TransactionTestHelper;
     use crate::transaction::{SchemaOperation, UpdateTableOperation};
     use crate::unit_test_utils::{copy_test_table, load_test_table, test_schema_flat};
     use crate::{Engine, Error, KernelError, Result, SnapshotRef};
@@ -1018,6 +1049,91 @@ mod tests {
             matches!(&error, Error::Kernel(KernelError::InvalidTransactionState(message))
             if message == &format!("custom operation name '{operation}' is reserved"))
         );
+        Ok(())
+    }
+
+    #[apply(test_all_txn_modes)]
+    #[case::write(UpdateTableOperation::Write, false)]
+    #[case::alter(UpdateTableOperation::AlterTable, true)]
+    #[tokio::test]
+    async fn unchanged_target_schema_preserves_metadata_unless_altering(
+        helper: impl TransactionTestHelper,
+        #[case] operation: UpdateTableOperation,
+        #[case] expect_metadata: bool,
+        #[values(1, 2)] stored_max_column_id: i64,
+    ) -> Result<()> {
+        // GIVEN: A column-mapped table has noncanonical schema JSON and a current or stale max ID.
+        let store = Arc::new(InMemory::new());
+        let engine = SyncEngine::new_with_store(store.clone());
+        let state = helper.new_state(Some(store.clone()));
+        let table_root = "memory:///";
+        let schema_string = r#"{
+            "type": "struct", "fields": [{
+                "name": "id", "type": "long", "nullable": true,
+                "metadata": {"delta.columnMapping.id": 2,
+                             "delta.columnMapping.physicalName": "col-id"}
+            }]
+        }"#;
+        add_commit(
+            table_root,
+            store.as_ref(),
+            0,
+            format!(
+                "{}\n{}\n{}",
+                // Explicit features avoid the legacy protocol's implicit CHECK-constraint support.
+                json!({"protocol": {
+                    "minReaderVersion": 3, "minWriterVersion": 7,
+                    "readerFeatures": ["columnMapping"],
+                    "writerFeatures": ["columnMapping"],
+                }}),
+                json!({"metaData": {
+                    "id": "test-table", "format": {"provider": "parquet", "options": {}},
+                    "schemaString": schema_string, "partitionColumns": [], "createdTime": 0,
+                    "configuration": {
+                        "delta.columnMapping.mode": "name",
+                        "delta.columnMapping.maxColumnId": stored_max_column_id.to_string(),
+                    },
+                }}),
+                json!({"commitInfo": {"operation": "CREATE TABLE"}}),
+            ),
+        )
+        .await
+        .unwrap();
+        let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
+        let (_, snapshot) = snapshot.write_checksum(&engine)?;
+        assert!(snapshot.crc_at_version().is_some());
+
+        // WHEN: A transaction requests the identical logical schema.
+        let transaction = helper.build_txn(
+            snapshot
+                .clone()
+                .update_table(operation, "test-engine", !expect_metadata)
+                .with_schema(snapshot.schema()),
+            &engine,
+        )?;
+        assert_eq!(transaction.should_emit_metadata, expect_metadata);
+        let post = commit_and_reload(&helper, transaction, &engine, &state)?;
+
+        // THEN: Both commit modes agree with a reload; only ALTER rewrites the stored metadata.
+        assert_eq!(post.version(), 1);
+        if expect_metadata {
+            assert_ne!(
+                post.table_configuration().metadata(),
+                snapshot.table_configuration().metadata()
+            );
+            assert_eq!(
+                post.table_properties().column_mapping_max_column_id,
+                Some(2)
+            );
+        } else {
+            assert_eq!(
+                post.table_configuration().metadata(),
+                snapshot.table_configuration().metadata()
+            );
+        }
+        if let Some(crc) = post.crc_at_version() {
+            assert_eq!(&crc.metadata, post.table_configuration().metadata());
+        }
         Ok(())
     }
 
@@ -1878,8 +1994,7 @@ mod tests {
         } else {
             let transaction = result?;
             assert!(!transaction.data_change);
-            let snapshot =
-                helper.commit_and_reload(transaction, &engine, &FileSystemCommitter, &state)?;
+            let snapshot = commit_and_reload(&helper, transaction, &engine, &state)?;
             assert_eq!(snapshot.version(), version + 1);
             assert!(snapshot.schema().contains("new_column"));
         }
@@ -1940,31 +2055,34 @@ mod tests {
     }
 
     #[rstest]
-    #[case::duplicate_app_id(&[], &[], &["app", "app"], "app_id app appears more than once")]
+    #[case::duplicate_app_id(&[], &[], &["app", "app"], "app_id app appears more than once", None)]
     #[case::duplicate_domain(
-        &["domain", "domain"], &[], &[], "domain metadata 'domain' appears more than once"
+        &["domain", "domain"], &[], &[], "two DomainMetadata actions",
+        Some("DELTA_DUPLICATE_DOMAIN_METADATA_INTERNAL_ERROR")
     )]
     #[case::added_and_removed_domain(
-        &["domain"], &["domain"], &[], "cannot be added and removed"
+        &["domain"], &["domain"], &[], "cannot be added and removed", None
     )]
     #[case::duplicate_removals(
-        &[], &["domain", "domain"], &[], "removed more than once"
+        &[], &["domain", "domain"], &[], "removed more than once", None
     )]
     #[case::duplicate_removal_precedes_add_remove_conflict(
-        &["domain"], &["domain", "domain"], &[], "removed more than once"
+        &["domain"], &["domain", "domain"], &[], "removed more than once", None
     )]
     #[case::add_remove_conflict_precedes_duplicate_addition(
-        &["domain", "domain"], &["domain"], &[], "cannot be added and removed"
+        &["domain", "domain"], &["domain"], &[], "cannot be added and removed", None
     )]
     #[case::duplicate_app_id_precedes_duplicate_addition(
-        &["domain", "domain"], &[], &["app", "app"], "app_id app appears more than once"
+        &["domain", "domain"], &[], &["app", "app"], "app_id app appears more than once", None
     )]
     fn duplicate_builder_values_are_rejected(
         #[case] additions: &[&str],
         #[case] removals: &[&str],
         #[case] app_ids: &[&str],
         #[case] expected: &str,
+        #[case] condition: Option<&str>,
     ) -> Result<()> {
+        // GIVEN: A builder with duplicate or conflicting actions.
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
         let mut builder = snapshot.update_table(UpdateTableOperation::Write, "test-engine", true);
         for domain in additions {
@@ -1977,12 +2095,27 @@ mod tests {
             builder = builder.with_transaction_id(*app_id, 1);
         }
 
+        // WHEN: The builder validates the actions.
         let error = builder.build(engine.as_ref()).unwrap_err();
-        assert!(matches!(
-            &error,
-            Error::Kernel(KernelError::InvalidTransactionState(_))
-        ));
+        // THEN: The first violation determines the error classification.
         assert!(error.to_string().contains(expected), "{error}");
+        if let Some(condition) = condition {
+            let Error::Delta(error) = error else {
+                panic!("expected Delta error: {error}")
+            };
+            assert_eq!(error.name(), condition);
+            assert_eq!(error.parameters()[0].value(), "domain");
+            let source = error.try_into_kernel_error().unwrap();
+            assert!(matches!(
+                source.without_backtrace(),
+                KernelError::InvalidTransactionState(_)
+            ));
+        } else {
+            assert!(matches!(
+                &error,
+                Error::Kernel(KernelError::InvalidTransactionState(_))
+            ));
+        }
         Ok(())
     }
 

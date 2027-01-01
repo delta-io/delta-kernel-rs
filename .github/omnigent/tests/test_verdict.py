@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from subprocess import CompletedProcess
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import yaml
 
@@ -215,10 +215,19 @@ class FinalReviewTest(unittest.TestCase):
     def test_publishes_pinned_approval_only_for_unchanged_discussion(self):
         changed_comment = dict(self.discussion, comments=[dict(self.comments[0], body="more")])
         with patch.object(gate, "snapshot", return_value=self.discussion), \
-             patch.object(gate.GitHub, "write") as write:
+             patch.object(gate.GitHub, "read", return_value={"head": {"sha": HEAD}}), \
+             patch.object(gate.GitHub, "write", return_value={"id": 55}) as write:
             self.run_main("approve")
         self.assertEqual(write.call_args.args[2]["commit_id"], HEAD)
         self.assertEqual(write.call_args.args[2]["event"], "APPROVE")
+        body = write.call_args.args[2]["body"]
+        self.assertIn("✅ AI approval granted", body)
+        self.assertIn("Reviewed commit `aaaaaaaa`", body)
+        self.assertEqual(body.count("<details>"), 2)
+        self.assertNotIn("<details open", body)
+        self.assertEqual(body.count("| ✅ |"), 5)
+        self.assertNotIn("Not run", body)
+        self.assertNotIn(gate.WITHHOLD_MARKER, body)
         self.assertIn("Rechecking PR #7 (aaaaaaaa)", self.printed)
         for name, snapshot in (
                 ("closed or moved", None), ("comment edited", changed_comment),
@@ -230,19 +239,234 @@ class FinalReviewTest(unittest.TestCase):
                 self.run_main("approve")
             write.assert_not_called()
 
+    def test_approve_dismisses_its_own_review_if_head_moved_or_recheck_fails(self):
+        # GIVEN: PR head advances or the post-POST head recheck raises PublicationError.
+        moved = "c" * 40
+        for name, read_side_effect in (
+                ("head moved", lambda _path: {"head": {"sha": moved}}),
+                ("recheck error", gate.PublicationError("transient read failure"))):
+            with self.subTest(name):
+                # WHEN / THEN: approve() self-dismisses the review it just created and exits non-zero.
+                with patch.object(gate, "snapshot", return_value=self.discussion), \
+                     patch.object(gate.GitHub, "read", side_effect=read_side_effect), \
+                     patch.object(gate.GitHub, "write", return_value={"id": 88}) as write, \
+                     self.assertRaisesRegex(SystemExit, "head changed or could not be rechecked"):
+                    self.run_main("approve")
+                self.assertEqual(
+                    [(call.args[0], call.args[1]) for call in write.call_args_list],
+                    [("POST", "repos/delta-io/delta-kernel-rs/pulls/7/reviews"),
+                     ("PUT", "repos/delta-io/delta-kernel-rs/pulls/7/reviews/88/dismissals")],
+                )
+
+        # GIVEN: An ambiguous POST failure where GitHub actually accepted the approval before head moved.
+        calls = []
+
+        def ambiguous_write(method, path, payload):
+            calls.append((method, path))
+            if method == "POST":
+                raise gate.PublicationError("response lost")
+            return {}
+
+        accepted = [[{"id": 91, "state": "APPROVED", "commit_id": HEAD,
+                      "user": {"login": "kernel-stamp[bot]", "type": "Bot"}}]]
+        with patch.object(gate, "snapshot", return_value=self.discussion), \
+             patch.object(gate.GitHub, "read", return_value={"head": {"sha": moved}}), \
+             patch.object(gate.GitHub, "pages", return_value=accepted), \
+             patch.object(gate.GitHub, "write", side_effect=ambiguous_write), \
+             self.assertRaisesRegex(gate.PublicationError, "response lost"):
+            self.run_main("approve")
+        self.assertEqual(
+            calls,
+            [("POST", "repos/delta-io/delta-kernel-rs/pulls/7/reviews"),
+             ("PUT", "repos/delta-io/delta-kernel-rs/pulls/7/reviews/91/dismissals")],
+        )
+
+        # GIVEN: Definite POST rejection (ambiguous=False) skips recheck and self-dismissal.
+        with self.subTest("definite rejection"), \
+             patch.object(gate, "snapshot", return_value=self.discussion), \
+             patch.object(gate.GitHub, "read") as read, \
+             patch.object(gate.GitHub, "pages") as pages, \
+             patch.object(gate.GitHub, "write",
+                          side_effect=gate.PublicationError("422", ambiguous=False)), \
+             self.assertRaisesRegex(gate.PublicationError, "422"):
+            self.run_main("approve")
+        read.assert_not_called()
+        pages.assert_not_called()
+
+        # GIVEN: Missing review id falls back to listing reviews; failed PUT reports unresolved.
+        with self.subTest("missing id"), \
+             patch.object(gate, "snapshot", return_value=self.discussion), \
+             patch.object(gate.GitHub, "read", return_value={"head": {"sha": moved}}), \
+             patch.object(gate.GitHub, "pages", return_value=accepted), \
+             patch.object(gate.GitHub, "write", return_value={}) as write, \
+             self.assertRaisesRegex(SystemExit, "head changed or could not be rechecked"):
+            self.run_main("approve")
+        self.assertEqual(
+            [(call.args[0], call.args[1]) for call in write.call_args_list],
+            [("POST", "repos/delta-io/delta-kernel-rs/pulls/7/reviews"),
+             ("PUT", "repos/delta-io/delta-kernel-rs/pulls/7/reviews/91/dismissals")],
+        )
+        with self.subTest("dismiss put fails"), \
+             patch.object(gate, "snapshot", return_value=self.discussion), \
+             patch.object(gate.GitHub, "read", return_value={"head": {"sha": moved}}), \
+             patch.object(gate.GitHub, "write",
+                          side_effect=lambda m, *_a: (_ for _ in ()).throw(
+                              gate.PublicationError("403")) if m == "PUT" else {"id": 92}), \
+             self.assertRaisesRegex(SystemExit, "may still be active; dismiss it manually"):
+            self.run_main("approve")
+
     def test_duplicate_approval_from_same_app_and_commit(self):
-        discussion = dict(self.discussion, comments=[*self.comments, {
-            "id": "review-22", "author": "kernel-stamp[bot]", "state": "APPROVED",
-            "commit_id": HEAD}])
-        with patch.dict(os.environ, VERIFIED_DISCUSSION=gate.fingerprint(discussion)), \
-             patch.object(gate, "snapshot", return_value=discussion), \
+        # GIVEN / WHEN / THEN: Existing Bot approval skips POST; User with same login does not.
+        bot_discussion = dict(self.discussion, comments=[*self.comments, {
+            "id": "review-22", "author": "kernel-stamp[bot]", "author_type": "Bot",
+            "state": "APPROVED", "commit_id": HEAD}])
+        with patch.dict(os.environ, VERIFIED_DISCUSSION=gate.fingerprint(bot_discussion)), \
+             patch.object(gate, "snapshot", return_value=bot_discussion), \
              patch.object(gate.GitHub, "write") as write:
             self.run_main("approve")
             write.assert_not_called()
+        user_discussion = dict(self.discussion, comments=[*self.comments, {
+            "id": "review-23", "author": "kernel-stamp[bot]", "author_type": "User",
+            "state": "APPROVED", "commit_id": HEAD}])
+        with patch.dict(os.environ, VERIFIED_DISCUSSION=gate.fingerprint(user_discussion)), \
+             patch.object(gate, "snapshot", return_value=user_discussion), \
+             patch.object(gate.GitHub, "read", return_value={"head": {"sha": HEAD}}), \
+             patch.object(gate.GitHub, "write", return_value={"id": 24}) as write:
+            self.run_main("approve")
+            write.assert_called_once()
 
     def test_unknown_mode_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, "expected verify or approve"):
+        with self.assertRaisesRegex(ValueError, "expected verify, approve or dismiss"):
             self.run_main("publish")
+
+    # === dismiss ===
+
+    def test_dismiss_clears_only_stale_approvals_from_the_verdict_app(self):
+        # GIVEN: Paginated reviews mixing stale/current App approvals, other bots, and humans,
+        # without HEAD_SHA or BASE_SHA in the environment (matching the production dismiss step).
+        old = "c" * 40
+        reviews = [
+            [{"id": 10, "state": "APPROVED", "commit_id": old,
+              "user": {"login": "kernel-stamp[bot]", "type": "Bot"}},
+             {"id": 11, "state": "APPROVED", "commit_id": HEAD,
+              "user": {"login": "kernel-stamp[bot]", "type": "Bot"}},
+             {"id": 12, "state": "DISMISSED", "commit_id": old,
+              "user": {"login": "kernel-stamp[bot]", "type": "Bot"}},
+             {"id": 13, "state": "COMMENTED", "commit_id": old,
+              "user": {"login": "kernel-stamp[bot]", "type": "Bot"}}],
+            [{"id": 14, "state": "APPROVED", "commit_id": old,
+              "user": {"login": "kernel-stamp[bot]", "type": "Bot"}},
+             {"id": 15, "state": "APPROVED", "commit_id": old,
+              "user": {"login": "other-bot[bot]", "type": "Bot"}},
+             {"id": 16, "state": "APPROVED", "commit_id": old,
+              "user": {"login": "maintainer", "type": "User"}},
+             {"id": 17, "state": "APPROVED", "commit_id": old,
+              "user": {"login": "kernel-stamp[bot]", "type": "User"}}],
+        ]
+        pr = {"state": "open", "head": {"sha": HEAD}}
+        env = {k: v for k, v in os.environ.items() if k not in ("HEAD_SHA", "BASE_SHA")}
+        # WHEN: verdict.py dismiss runs against the live PR head.
+        with patch.dict(os.environ, env, clear=True), \
+             patch.object(gate.GitHub, "read", return_value=pr), \
+             patch.object(gate.GitHub, "pages", return_value=reviews), \
+             patch.object(gate.GitHub, "write") as write:
+            self.run_main("dismiss")
+        # THEN: Only stale APPROVED reviews by the verdict App bot are dismissed.
+        self.assertEqual(
+            [(call.args[0], call.args[1]) for call in write.call_args_list],
+            [("PUT", "repos/delta-io/delta-kernel-rs/pulls/7/reviews/10/dismissals"),
+             ("PUT", "repos/delta-io/delta-kernel-rs/pulls/7/reviews/14/dismissals")],
+        )
+        self.assertIn(HEAD[:8], write.call_args_list[0].args[2]["message"])
+        self.assertIn("Dismissed 2 stale approvals from kernel-stamp[bot]", self.printed)
+
+    def test_dismiss_continues_after_one_failure_and_raises_at_end(self):
+        # GIVEN: Two stale bot approvals where the first dismissal fails with PublicationError.
+        old = "c" * 40
+        reviews = [
+            [{"id": 10, "state": "APPROVED", "commit_id": old,
+              "user": {"login": "kernel-stamp[bot]", "type": "Bot"}},
+             {"id": 14, "state": "APPROVED", "commit_id": old,
+              "user": {"login": "kernel-stamp[bot]", "type": "Bot"}}],
+        ]
+        pr = {"state": "open", "head": {"sha": HEAD}}
+        calls = []
+
+        def fake_write(method, path, payload):
+            calls.append(path)
+            if "/10/" in path:
+                raise gate.PublicationError("already dismissed")
+            return {}
+
+        # WHEN / THEN: Both dismissals are attempted and RuntimeError reports the failed ID.
+        with patch.object(gate.GitHub, "read", return_value=pr), \
+             patch.object(gate.GitHub, "pages", return_value=reviews), \
+             patch.object(gate.GitHub, "write", side_effect=fake_write), \
+             self.assertRaisesRegex(RuntimeError, "10"):
+            self.run_main("dismiss")
+        self.assertEqual(len(calls), 2)
+
+    def test_dismiss_lists_reviews_before_reading_head_so_new_head_approval_is_kept(self):
+        # GIVEN: Reviews are snapshotted before the live PR head is read, so an approval for the
+        # latest head B observed in the review list matches the subsequently read live head B.
+        order = []
+        old = "c" * 40
+
+        def fake_pages(_path):
+            order.append("pages")
+            return [[{"id": 10, "state": "APPROVED", "commit_id": old,
+                      "user": {"login": "kernel-stamp[bot]", "type": "Bot"}},
+                     {"id": 11, "state": "APPROVED", "commit_id": HEAD,
+                      "user": {"login": "kernel-stamp[bot]", "type": "Bot"}}]]
+
+        def fake_read(_path):
+            order.append("read")
+            return {"state": "open", "head": {"sha": HEAD}}
+
+        # WHEN: verdict.py dismiss runs.
+        with patch.object(gate.GitHub, "pages", side_effect=fake_pages), \
+             patch.object(gate.GitHub, "read", side_effect=fake_read), \
+             patch.object(gate.GitHub, "write") as write:
+            self.run_main("dismiss")
+        # THEN: Reviews are listed before reading live head, and only the stale review is dismissed.
+        self.assertEqual(order[0], "pages")
+        self.assertEqual(order[1], "read")
+        self.assertEqual(
+            [(call.args[0], call.args[1]) for call in write.call_args_list],
+            [("PUT", "repos/delta-io/delta-kernel-rs/pulls/7/reviews/10/dismissals")],
+        )
+
+        # GIVEN: Head moves back to a candidate's commit between two dismissals.
+        other = "d" * 40
+        heads = iter([{"state": "open", "head": {"sha": HEAD}},
+                      {"state": "open", "head": {"sha": old}}])
+        reviews = [[{"id": 10, "state": "APPROVED", "commit_id": other,
+                     "user": {"login": "kernel-stamp[bot]", "type": "Bot"}},
+                    {"id": 11, "state": "APPROVED", "commit_id": old,
+                     "user": {"login": "kernel-stamp[bot]", "type": "Bot"}}]]
+        # WHEN / THEN: Review 10 is dismissed, then review 11 is spared because old is now current.
+        with patch.object(gate.GitHub, "pages", return_value=reviews), \
+             patch.object(gate.GitHub, "read", side_effect=lambda _p: next(heads)), \
+             patch.object(gate.GitHub, "write") as write:
+            self.run_main("dismiss")
+        self.assertEqual(
+            [(call.args[0], call.args[1]) for call in write.call_args_list],
+            [("PUT", "repos/delta-io/delta-kernel-rs/pulls/7/reviews/10/dismissals")],
+        )
+
+    def test_dismiss_skips_closed_prs_and_rejects_empty_app_slug(self):
+        # GIVEN: A closed PR that still has a stale verdict-App approval.
+        stale = [[{"id": 10, "state": "APPROVED", "commit_id": "c" * 40,
+                   "user": {"login": "kernel-stamp[bot]", "type": "Bot"}}]]
+        with patch.object(gate.GitHub, "pages", return_value=stale), \
+             patch.object(gate.GitHub, "read",
+                          return_value={"state": "closed", "head": {"sha": HEAD}}), \
+             patch.object(gate.GitHub, "write") as write:
+            self.run_main("dismiss")
+            write.assert_not_called()
+        with patch.dict(os.environ, APP_SLUG="  "), \
+             self.assertRaisesRegex(ValueError, "APP_SLUG"):
+            self.run_main("dismiss")
 
     # === verify ===
 
@@ -262,8 +486,8 @@ class FinalReviewTest(unittest.TestCase):
                 "body": body,
                 "url": f"https://github.com/o/r/pull/7#issuecomment-{number}"}
 
-    def check_review(self, *comments, trusted=("github-actions",)):
-        return gate.latest_ai_review_check(list(comments), HEAD, BASE, set(trusted))
+    def check_review(self, *comments, trusted=("github-actions",), compare=None):
+        return gate.latest_ai_review_check(list(comments), HEAD, BASE, set(trusted), compare)
 
     def test_completed_review_with_no_blockers_or_should_fixes_passes_even_with_nits(self):
         for counts in ((0, 0, 0), (0, 0, 2)):
@@ -342,10 +566,92 @@ class FinalReviewTest(unittest.TestCase):
             with self.subTest(counts=counts):
                 self.assertEqual(tuple(map(int, gate.HEADLINE.search(body).groups())), counts)
 
-    def test_review_check_withholds_when_the_base_moved_since_the_review(self):
-        reason, _ = self.check_review(self.ai_review(base="d" * 40))
-        self.assertIn("The reviewed base (`dddddddd`) differs from the PR base (`bbbbbbbb`)",
-                      reason)
+    @staticmethod
+    def comparisons(forks):
+        def compare(tip, head):
+            return {"base_commit": {"sha": tip}, "merge_base_commit": {"sha": forks[tip]}}
+        return Mock(side_effect=compare)
+
+    def test_base_advance_reuses_review_only_for_verified_same_merge_base(self):
+        # GIVEN: The reviewed and current tips may have different or unknown forks.
+        old, fork = "d" * 40, "e" * 40
+        for previous, current, reason in (
+            (fork, fork, None),
+            (fork, BASE, "merge base changed from `eeeeeeee` to `bbbbbbbb`. Run `/review`"),
+            (None, fork, "comparison was unavailable. Retry `/verdict`"),
+            (fork, None, "comparison was unavailable. Retry `/verdict`"),
+            (None, None, "comparison was unavailable. Retry `/verdict`"),
+        ):
+            with self.subTest(previous=previous, current=current):
+                lookup = self.comparisons({old: previous, BASE: current})
+                # WHEN: Verdict checks a review at the older tip.
+                result = self.check_review(self.ai_review(base=old), compare=lookup)
+                # THEN: Stop at the first unavailable fork and explain how to recover.
+                calls = [call(old, HEAD)]
+                if previous is not None:
+                    calls.append(call(BASE, HEAD))
+                self.assertEqual(lookup.call_args_list, calls)
+                if reason is None:
+                    self.assertIsNone(result)
+                else:
+                    self.assertIn(reason, result[0])
+
+    def test_metadata_review_checks_latest_code_review_across_base_advances(self):
+        # GIVEN: A metadata review and the latest code review predate a base advance.
+        old = "d" * 40
+        metadata = self.metadata_review(103, base=old)
+        for counts, allowed in [((0, 0, 1), True), ((1, 0, 0), False), ((0, 1, 0), False)]:
+            with self.subTest(counts=counts):
+                lookup = self.comparisons({old: "e" * 40, BASE: "e" * 40})
+                # WHEN: An older clean review also exists at the current tip.
+                result = self.check_review(
+                    self.ai_review(100), self.ai_review(102, base=old, counts=counts),
+                    metadata, compare=lookup,
+                )
+                # THEN: The latest code findings decide, with one lookup per tip.
+                self.assertEqual(result is None, allowed)
+                self.assertEqual(lookup.call_count, 2)
+                if not allowed:
+                    self.assertIn("cannot clear", result[0])
+
+    def test_metadata_review_cannot_skip_newer_code_review_at_different_fork(self):
+        # GIVEN: A newer blocking code review covers a different patch.
+        old = "d" * 40
+        blocker = self.ai_review(102, base=old, counts=(1, 0, 0))
+        metadata = self.metadata_review(103)
+        for older in ([], [self.ai_review(100)]):
+            with self.subTest(older_clean=bool(older)):
+                # WHEN: A clean metadata review follows the blocker.
+                lookup = self.comparisons({old: "f" * 40, BASE: "e" * 40})
+                result = self.check_review(*older, blocker, metadata, compare=lookup)
+                # THEN: Even a matching older review cannot establish approval.
+                self.assertIsNotNone(result)
+                self.assertIn("could not be matched", result[0])
+                self.assertIn("/review full", result[0])
+
+    def test_verify_with_advanced_base_checks_both_ranges_and_handles_api_failure(self):
+        # GIVEN: The reviewed and current bases share a fork with the PR.
+        old = "d" * 40
+        comparisons = {
+            f"repos/delta-io/delta-kernel-rs/compare/{tip}...{HEAD}":
+                {"base_commit": {"sha": tip}, "merge_base_commit": {"sha": "e" * 40}}
+            for tip in (old, BASE)
+        }
+        # WHEN: GitHub confirms both comparisons.
+        outputs, _, assess = self.verify_with(
+            comments=[self.ai_review(base=old)], comparisons=comparisons
+        )
+        # THEN: The verifier assesses the discussion before allowing approval.
+        self.assertIn("fingerprint", outputs)
+        assess.assert_called_once()
+
+        # WHEN: The GitHub client fails to read the comparison.
+        outputs, write, assess = self.verify_with(
+            comments=[self.ai_review(base=old)], comparisons={}
+        )
+        # THEN: Withhold approval before assessment.
+        self.assertIn("comparison was unavailable", self.posted(outputs, write))
+        assess.assert_not_called()
 
     STACK_BODY = ("## Stacked PRs\n"
                   "- [parent](https://github.com/delta-io/delta-kernel-rs/pull/6)\n"
@@ -375,17 +681,24 @@ class FinalReviewTest(unittest.TestCase):
             gate.verify("o/r", "7", HEAD, BASE)
 
     def verify_with(self, pr_update=None, comments=CURRENT, threads=(), assessed=None,
-                    parent=None):
+                    parent=None, comparisons=None):
         pr = {"state": "open", "draft": False, "head": {"sha": HEAD}, "base": {"sha": BASE},
               "title": "fix: title", "body": "body"} | (pr_update or {})
         pulls = {"repos/delta-io/delta-kernel-rs/pulls/7": pr,
                  "repos/delta-io/delta-kernel-rs/pulls/6": parent}
+        def read(path):
+            if comparisons is not None and "/compare/" in path:
+                if path not in comparisons:
+                    raise gate.PublicationError("Comparison unavailable")
+                return comparisons[path]
+            return pulls[path]
+
         comments = [self.ai_review()] if comments is CURRENT else comments
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "output"
             with patch.object(Path, "read_text", lambda path: self.PATCH_TEXT), \
                  patch.dict(os.environ, GITHUB_OUTPUT=str(output)), \
-                 patch.object(gate.GitHub, "read", side_effect=lambda path: pulls[path]), \
+                 patch.object(gate.GitHub, "read", side_effect=read), \
                  patch.object(gate, "read_comments", return_value=comments), \
                  patch.object(gate, "unresolved_threads", return_value=list(threads)), \
                  patch.object(gate.GitHub, "write") as write, \
@@ -413,8 +726,8 @@ class FinalReviewTest(unittest.TestCase):
                 ("draft", {"pr_update": {"draft": True}}, "closed or a draft", False),
                 ("moved", {"pr_update": {"head": {"sha": "c" * 40}}}, "changed during", False),
                 ("no review", {"comments": []}, "No completed AI review", False),
-                ("base moved", {"comments": [self.ai_review(base="d" * 40)]},
-                 "differs from the PR base", False),
+                ("base moved during verification", {"pr_update": {"base": {"sha": "d" * 40}}},
+                 "changed during", False),
                 ("open parent", {"pr_update": {"body": self.STACK_BODY},
                                  "parent": {"merged_at": None}},
                  "stacked parent PR #6 is not merged", False),
@@ -432,7 +745,7 @@ class FinalReviewTest(unittest.TestCase):
                 self.assertEqual(assess.called, assessed)
                 body = self.posted(outputs, write)
                 self.assertTrue(body.startswith(
-                    f"<!-- ai-verdict-withheld -->\n{gate.NOT_APPROVED_HEADING}"))
+                    f"<!-- ai-verdict-withheld -->\n\n{gate.NOT_APPROVED_HEADING}"))
                 self.assertIn("`aaaaaaaa`", body)
                 self.assertIn("[Workflow run](https://example/run)", body)
                 self.assertIn(text, body)
@@ -448,15 +761,32 @@ class FinalReviewTest(unittest.TestCase):
         self.assertIn("- [b.rs](https://github.com/o/r/2)", body)
         self.assertIn("/verdict", self.printed)
 
-    def test_withhold_comment_has_the_polished_format(self):
-        with contextlib.redirect_stdout(io.StringIO()):
-            outputs = gate.withhold(HEAD, "no review.", ["[a.rs:1](https://github.com/o/r/1): x"])
-        self.assertEqual(json.loads(outputs["withhold_body"]), "\n".join([
-            "<!-- ai-verdict-withheld -->", gate.NOT_APPROVED_HEADING, "",
-            "No review.", "", "- [a.rs:1](https://github.com/o/r/1): x", "",
-            gate.NOT_APPROVED_NOTE, "", "---",
-            "<sub>Reviewed `aaaaaaaa` \u00b7 [Workflow run](https://example/run)</sub>",
-            gate.EXPERIMENTAL_FOOTER]))
+    def test_verdict_stops_at_the_failed_check_and_shows_the_same_reason_in_actions(self):
+        # GIVEN: Each fixture fails at a different point in the verification sequence.
+        for passed, (check, kwargs) in enumerate((
+                ("PR state", {"pr_update": {"draft": True}}),
+                ("Stack", {"pr_update": {"body": self.STACK_BODY}, "parent": {"merged_at": None}}),
+                ("AI review", {"comments": [self.ai_review(counts=(0, 1, 0))]}),
+                ("Threads", {"threads": [self.OPEN_THREAD]}),
+                ("Feedback", {"assessed": ("missing evidence.", ["See the earlier reply."])}))):
+            with self.subTest(check), tempfile.TemporaryDirectory() as directory:
+                # WHEN: Run the read-only verifier with an Actions summary destination.
+                summary = Path(directory, "summary")
+                with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)):
+                    outputs, write, _ = self.verify_with(**kwargs)
+                body = self.posted(outputs, write)
+
+                # THEN: A quiet automatic run explains the same decision as an explicit verdict.
+                self.assertEqual(summary.read_text(), body + "\n")
+                self.assertEqual(body.count("<details>"), 2)
+                self.assertNotIn("<details open", body)
+                self.assertIn(f"❌ Failed ({check})</summary>", body)
+                self.assertEqual(body.count("| ✅ |"), passed)
+                self.assertEqual(body.count("| ❌ |"), 1)
+                self.assertIn(f"| {check} | ❌ |", body)
+                self.assertEqual(body.count("| — | Not run |"), 4 - passed)
+                self.assertIn(gate.NOT_APPROVED_NOTE, body)
+                self.assertNotIn("AI approval granted", body)
 
     def test_verify_logs_progress_without_workflow_commands(self):
         outputs, _, _ = self.verify_with()
@@ -474,7 +804,7 @@ class FinalReviewTest(unittest.TestCase):
 
     def test_withhold_body_is_one_bounded_json_line(self):
         with contextlib.redirect_stdout(io.StringIO()):
-            outputs = gate.withhold(HEAD, "because.", ["x" * 40_000])
+            outputs = gate.withhold(HEAD, "Feedback", "because.", ["x" * 40_000])
         body = json.loads(outputs["withhold_body"])
         self.assertLess(len(body), 31_000)
         self.assertTrue(body.endswith("[Truncated.]"))
@@ -695,6 +1025,43 @@ class FinalReviewTest(unittest.TestCase):
         return gate.verification_problems(
             comments, self.EVIDENCE, [base | decision for decision in decisions])
 
+    def test_answer_requires_a_later_substantive_human_reply_on_the_question(self):
+        # GIVEN: A trusted question about the old public API.
+        question = self.code_finding(1, "Question1")
+        answer = self.entry(2, "inline", author_type="User", in_reply_to_id=1,
+                            body="The templates were only exported within their module.")
+        decisions = [{"id": "inline-1", "status": "answered", "evidence_comment_id": "inline-2"},
+                     {"id": "inline-2", "status": "no_request"}]
+
+        # WHEN: The model cites an answer, validate both the request and its reply.
+        self.assertEqual(self.problems([question, answer], *decisions), [])
+
+        # THEN: Neither a code finding, a spoof nor an unrelated answer qualifies.
+        for request, reply in (
+            (self.code_finding(1), answer), (dict(question, author_type="User"), answer),
+            (question, dict(answer, body="Done")), (question, dict(answer, in_reply_to_id=7)),
+            (question, dict(answer, author_type="Bot")),
+        ):
+            self.assertTrue(self.problems([request, reply], *decisions))
+        self.assertTrue(self.problems([answer, question], *decisions))
+        self.assertTrue(self.problems([question], {"id": "inline-1", "status": "no_request"}))
+
+    def test_file_thread_requires_the_declared_pr_text_evidence(self):
+        # GIVEN: A description request uses a changed file as its discussion location.
+        thread = self.code_finding(1, "Nit1")
+        thread["path"] = "lib.rs"
+        thread["body"] = thread["body"].replace('{"head_sha"', '{"target": "description", "head_sha"')
+        fixed = {"id": "inline-1", "status": "fixed", "source": "description",
+                 "quote": "Retries are now bounded."}
+
+        # WHEN: The description contains the requested clarification.
+        self.assertEqual(self.problems([thread], fixed), [])
+
+        # THEN: Wrong evidence, missing text and copied markers fail.
+        self.assertTrue(self.problems([thread], dict(fixed, source="title", quote="fix: return errors")))
+        self.assertTrue(self.problems([thread], dict(fixed, quote="A missing line.")))
+        self.assertTrue(self.problems([dict(thread, author_type="User")], fixed))
+
     def test_inline_file_feedback_cannot_be_fixed_by_title_or_description(self):
         inline = self.entry(1, "inline", path="lib.rs", line=3)
         review = self.entry(2)
@@ -809,25 +1176,22 @@ class FinalReviewTest(unittest.TestCase):
                                "evidence_comment_id": "conversation-11"})
         self.assertEqual(found, [])
 
-    def test_out_of_scope_notes_in_the_ai_summary_are_not_sent_to_the_verifier(self):
-        summary = self.ai_review(tail="## Out of scope / existing issues\n\n### [Blocker 9] Old\n"
-                                       "Pre-existing panic.\n")
-        assert "Pre-existing panic." in summary["body"]
-        sent = []
-        def capture(disc, patch_text):
-            sent.append(disc)
-        with patch.object(gate, "assess", side_effect=capture), \
-             patch.object(gate, "read_comments", return_value=[summary]), \
-             patch.object(gate, "unresolved_threads", return_value=[]), \
-             patch.object(gate.GitHub, "read", return_value={
-                 "state": "open", "draft": False, "head": {"sha": HEAD}, "base": {"sha": BASE},
-                 "title": "t", "body": "b"}), \
-             patch.object(Path, "read_text", lambda path: self.PATCH_TEXT), \
-             contextlib.redirect_stdout(io.StringIO()):
-            gate.verify("o/r", "7", HEAD, BASE)
-        self.assertNotIn("Pre-existing panic.", sent[0]["comments"][0]["body"])
-        self.assertIn("Pre-existing panic.", summary["body"])
-        self.assertEqual(sent[0]["comments"][0]["id"], summary["id"])
+    def test_only_trusted_summaries_and_legacy_bot_findings_are_excluded(self):
+        # GIVEN: A zero-finding assessment asks for confirmation, as on PR 4705.
+        summary = self.ai_review(100, tail="Can you confirm whether crate-root paths existed?")
+        spoof = self.ai_review(101, author="mallory")
+        thread = self.code_finding(7, "Question1")
+        legacy = dict(self.code_finding(8, "Nit2"), id="conversation-7981560203")
+        human = dict(legacy, id="conversation-9", author_type="User")
+        comments = [summary, spoof, thread, legacy, human]
+
+        # WHEN: Every thread is resolved.
+        outputs, _, assess = self.verify_with(comments=comments)
+
+        # THEN: Summary prose cannot block, but the approval still pins the whole discussion.
+        self.assertEqual(assess.call_args.args[0]["comments"], [spoof, thread, human])
+        self.assertEqual(outputs["fingerprint"], gate.fingerprint({
+            "title": "fix: title", "body": "body", "comments": comments}))
 
     # === Same-head metadata-only reviews ===
 
@@ -888,14 +1252,26 @@ class FinalReviewTest(unittest.TestCase):
         subprocess.run([sys.executable, "-E", "-S", "-c", "import verdict"],
                        cwd=Path(gate.__file__).parent, check=True)
 
-    def test_verdict_runs_only_on_its_command_or_dispatch(self):
+    def test_verdict_runs_only_on_its_command_dispatch_call_or_synchronize(self):
         workflow = self.workflow()
-        self.assertEqual(set(workflow[True]), {"issue_comment", "workflow_dispatch"})
+        self.assertEqual(set(workflow[True]),
+                         {"issue_comment", "pull_request_target", "workflow_call",
+                          "workflow_dispatch"})
         pr = workflow[True]["workflow_dispatch"]["inputs"]["pr"]
         self.assertEqual((pr["required"], pr["type"]), (True, "string"))
+        call_inputs = workflow[True]["workflow_call"]["inputs"]
+        self.assertEqual((call_inputs["pr"]["required"], call_inputs["pr"]["type"]),
+                         (True, "string"))
+        self.assertEqual((call_inputs["called_from_review"]["type"],
+                          call_inputs["called_from_review"]["default"]), ("boolean", False))
+        self.assertEqual((call_inputs["post_failure_comment"]["type"],
+                          call_inputs["post_failure_comment"]["default"]), ("boolean", True))
         self.assertEqual(workflow["permissions"], {"contents": "read"})
         self.assertEqual(workflow["concurrency"]["group"], "ai-verdict-${{ github.run_id }}")
-        self.assertEqual(list(workflow["jobs"]), ["authorize", "verify", "report", "approve"])
+        self.assertEqual(
+            list(workflow["jobs"]),
+            ["authorize", "verify", "report", "approve", "check-stale-approval", "dismiss"],
+        )
         condition = workflow["jobs"]["authorize"]["if"]
         self.assertIn("contains(github.event.comment.body, '/verdict')", condition)
         self.assertIn("!endsWith(github.actor, '[bot]')", condition)
@@ -1011,18 +1387,20 @@ class FinalReviewTest(unittest.TestCase):
         result, body = self.run_report("")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(body.startswith(
-            f"<!-- ai-verdict-withheld -->\n{gate.NOT_APPROVED_HEADING}"))
+            f"<!-- ai-verdict-withheld -->\n\n{gate.NOT_APPROVED_HEADING}"))
         self.assertIn("[Workflow run](https://example/run)", body)
         self.assertIn(gate.NOT_APPROVED_NOTE, body)
         self.assertIn(gate.EXPERIMENTAL_FOOTER, body)
+        self.assertIn("retry `/verdict`", body)
+        self.assertNotIn("✅", body)
         result, body = self.run_report("{}")
         self.assertNotEqual(result.returncode, 0)
         self.assertIsNone(body)
 
-    def test_only_the_environment_gated_approve_job_can_use_the_app_key(self):
+    def test_only_environment_gated_jobs_can_use_the_app_key(self):
         jobs = self.workflow()["jobs"]
         self.assertNotIn("FINAL_REVIEW_APP_KEY", json.dumps({
-            name: job for name, job in jobs.items() if name != "approve"}))
+            name: job for name, job in jobs.items() if name not in ("approve", "dismiss")}))
         approve = jobs["approve"]
         self.assertEqual(approve["environment"], "final-review")
         self.assertEqual(approve["permissions"], {"contents": "read"})
@@ -1044,10 +1422,171 @@ class FinalReviewTest(unittest.TestCase):
         self.assertEqual(final["env"]["OMNIGENT_BOT_LOGIN"], "${{ vars.OMNIGENT_BOT_LOGIN }}")
         self.assertEqual(final["env"]["HEAD_SHA"], "${{ needs.verify.outputs.head_sha }}")
 
-    def test_the_ai_review_workflow_is_unchanged_by_final_review(self):
+    def run_check_stale(self, reviews_pages, live_head=HEAD):
+        step = self.workflow()["jobs"]["check-stale-approval"]["steps"][0]
+        with tempfile.TemporaryDirectory() as directory:
+            fake_gh = Path(directory, "gh")
+            fake_gh.write_text(
+                "#!/bin/sh\n"
+                "case \"$*\" in\n"
+                "  *'--paginate --slurp'*'/reviews?per_page=100'*) "
+                f"printf '%s' {json.dumps(json.dumps(reviews_pages))} ;;\n"
+                "  *'pulls/7'*'--jq .head.sha'*) "
+                f"printf '%s\\n' {json.dumps(live_head)} ;;\n"
+                "  *) echo \"unexpected gh args: $*\" >&2; exit 2 ;;\n"
+                "esac\n"
+            )
+            fake_gh.chmod(0o755)
+            output = Path(directory, "output")
+            result = subprocess.run(
+                ["bash", "-c", step["run"]], capture_output=True, text=True,
+                env={**os.environ, "PATH": f"{directory}:{os.environ['PATH']}",
+                     "REPO": "o/r", "PR_NUMBER": "7", "GITHUB_OUTPUT": str(output)})
+            parsed = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        return result, parsed
+
+    def test_synchronize_dismisses_only_stale_bot_approvals_with_least_privilege(self):
+        workflow = self.workflow()
+        self.assertEqual(workflow[True]["pull_request_target"]["types"], ["synchronize"])
+        jobs = workflow["jobs"]
+        self.assertNotIn("pull_request_target", jobs["authorize"]["if"])
+
+        check = jobs["check-stale-approval"]
+        self.assertEqual(check["permissions"], {"contents": "read", "pull-requests": "read"})
+        self.assertEqual(check["concurrency"], {
+            "group": "ai-verdict-dismiss-${{ github.event.pull_request.number }}",
+            "cancel-in-progress": False})
+        self.assertNotIn("environment", check)
+        self.assertNotIn("secrets.", json.dumps(check))
+        for part in ("github.event_name == 'pull_request_target'",
+                     "github.event.action == 'synchronize'",
+                     "vars.FINAL_REVIEW_APP_ID != ''",
+                     "github.ref == format('refs/heads/{0}', "
+                     "github.event.repository.default_branch)"):
+            self.assertIn(part, check["if"])
+
+        old = "c" * 40
+        for name, pages, expected in (
+                ("stale bot approval",
+                 [[{"state": "APPROVED", "commit_id": old, "user": {"type": "Bot"}}]], "true"),
+                ("stale bot approval on page 2 with null user on page 1",
+                 [[{"state": "APPROVED", "commit_id": old, "user": None}],
+                  [{"state": "APPROVED", "commit_id": old, "user": {"type": "Bot"}}]], "true"),
+                ("bot approval on current head",
+                 [[{"state": "APPROVED", "commit_id": HEAD, "user": {"type": "Bot"}}]], "false"),
+                ("human approval on old head",
+                 [[{"state": "APPROVED", "commit_id": old, "user": {"type": "User"}}]], "false"),
+                ("null user only",
+                 [[{"state": "APPROVED", "commit_id": old, "user": None}]], "false"),
+                ("dismissed bot approval only",
+                 [[{"state": "DISMISSED", "commit_id": old, "user": {"type": "Bot"}}]], "false"),
+                ("no reviews", [[]], "false")):
+            with self.subTest(name):
+                res, parsed = self.run_check_stale(pages)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(parsed["has_stale_bot_approval"], expected)
+
+        dismiss_job = jobs["dismiss"]
+        self.assertEqual(dismiss_job["needs"], "check-stale-approval")
+        self.assertEqual(dismiss_job["environment"], "final-review")
+        self.assertEqual(dismiss_job["permissions"],
+                         {"contents": "read", "pull-requests": "write"})
+        self.assertEqual(dismiss_job["concurrency"], {
+            "group": "ai-verdict-dismiss-${{ github.event.pull_request.number }}",
+            "cancel-in-progress": False})
+        for part in ("needs.check-stale-approval.outputs.has_stale_bot_approval == 'true'",
+                     "vars.FINAL_REVIEW_APP_ID != ''",
+                     "github.ref == format('refs/heads/{0}', "
+                     "github.event.repository.default_branch)"):
+            self.assertIn(part, dismiss_job["if"])
+        for step in dismiss_job["steps"]:
+            if "uses" in step:
+                self.assertRegex(step["uses"].split()[0], r"@[0-9a-f]{40}$")
+        token_step = next(s for s in dismiss_job["steps"] if s.get("id") == "final-app")
+        self.assertEqual(token_step["with"]["permission-pull-requests"], "read")
+        run_step = dismiss_job["steps"][-1]
+        self.assertEqual(run_step["run"], "python3 .github/omnigent/verdict.py dismiss")
+        self.assertEqual(run_step["env"], {
+            "GH_TOKEN": "${{ github.token }}",
+            "APP_SLUG": "${{ steps.final-app.outputs.app-slug }}",
+            "REPO": "${{ github.repository }}",
+            "PR_NUMBER": "${{ github.event.pull_request.number }}",
+        })
+
+    def test_ai_review_calls_ai_verdict_silently_only_after_a_clean_review(self):
+        review_workflow = self.workflow("ai-review.yml")
         text = (WORKFLOWS / "ai-review.yml").read_text()
-        for name in ("FINAL_REVIEW", "verdict.py", "approve_review"):
-            self.assertNotIn(name, text)
+        for secret_or_script in ("FINAL_REVIEW_APP_KEY", "verdict.py"):
+            self.assertNotIn(secret_or_script, text)
+        review_job = review_workflow["jobs"]["review"]
+        self.assertIn("steps.context.outputs.unchanged_clean == 'true'",
+                      review_job["outputs"]["clean_review"])
+        self.assertIn("steps.publish.outputs.clean_review == 'true'",
+                      review_job["outputs"]["clean_review"])
+        publish_step = next(s for s in review_job["steps"] if s.get("id") == "publish")
+        self.assertIn("clean_review", publish_step["run"])
+        self.assertIn("--metadata-hash", publish_step["run"])
+        for step_name in ("Materialize PR source reference", "Run AI review",
+                          "Publish non-blocking PR check", "Summarize AI review inputs"):
+            step = next(s for s in review_job["steps"] if s.get("name") == step_name)
+            self.assertIn("steps.context.outputs.skip_review != 'true'", step["if"])
+        notify_step = next(s for s in review_job["steps"]
+                           if s.get("name") == "Notify skipped unchanged review")
+        self.assertIn("steps.context.outputs.skip_review == 'true'", notify_step["if"])
+        self.assertIn("steps.context.outputs.unchanged_clean != 'true'", notify_step["if"])
+        self.assertIn("/review full", notify_step["run"])
+
+        # Exercise the exact clean_review jq expression against publication_record.json shapes.
+        jq_expr = re.search(r"jq -r '([^']+)'", publish_step["run"])[1]
+        for name, record, expected in (
+                ("0/0/0 complete", {"complete": True, "findings": [], "errors": []}, "true"),
+                ("0/0/1 nit only", {"complete": True, "findings": [{"severity": "Nit"}],
+                                    "errors": []}, "true"),
+                ("question", {"complete": True, "findings": [{"severity": "Question"}],
+                              "errors": []}, "true"),
+                ("1 blocker", {"complete": True, "findings": [{"severity": "Blocker"}],
+                               "errors": []}, "false"),
+                ("1 should fix", {"complete": True, "findings": [{"severity": "Should Fix"}],
+                                  "errors": []}, "false"),
+                ("incomplete", {"complete": False, "findings": [], "errors": []}, "false"),
+                ("with error", {"complete": True, "findings": [], "errors": ["boom"]}, "false")):
+            with self.subTest(clean_review_case=name):
+                res = subprocess.run(["jq", "-r", jq_expr], input=json.dumps(record),
+                                     capture_output=True, text=True, check=True)
+                self.assertEqual(res.stdout.strip(), expected)
+
+        verdict_caller = review_workflow["jobs"]["verdict"]
+        self.assertEqual(set(verdict_caller["needs"]), {"authorize", "review"})
+        self.assertEqual(verdict_caller["uses"], "./.github/workflows/ai-verdict.yml")
+        self.assertEqual(verdict_caller["secrets"], "inherit")
+        self.assertEqual(verdict_caller["with"], {
+            "pr": "${{ needs.authorize.outputs.pr_number }}",
+            "called_from_review": True,
+            "post_failure_comment": False,
+        })
+        for part in ("vars.FINAL_REVIEW_APP_ID != ''",
+                     "needs.review.outputs.clean_review == 'true'",
+                     "github.ref == format('refs/heads/{0}', "
+                     "github.event.repository.default_branch)"):
+            self.assertIn(part, verdict_caller["if"])
+
+        # Verify workflow_call behavior inside ai-verdict.yml: resolves PR even when the caller
+        # event was issue_comment ("/review") or pull_request_target, and suppresses report when
+        # post_failure_comment is false.
+        for caller_event, extra in (("issue_comment", {"COMMENT_BODY": "/review"}),
+                                    ("pull_request_target", {})):
+            with self.subTest(caller_event=caller_event):
+                result, parsed = self.resolve_trigger(
+                    caller_event, CALLED_FROM_REVIEW="true", DISPATCH_PR="42",
+                    FINAL_REVIEW_APP_ID="1234", **extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((parsed["skip"], parsed["pr_number"]), ("false", "42"))
+        jobs = self.workflow()["jobs"]
+        self.assertIn("inputs.called_from_review == true", jobs["authorize"]["if"])
+        self.assertIn("format('{0}', inputs.post_failure_comment) != 'false'",
+                      jobs["report"]["if"])
+        self.assertIn("inputs.called_from_review != true",
+                      jobs["check-stale-approval"]["if"])
 
 
 if __name__ == "__main__":

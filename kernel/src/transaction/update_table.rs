@@ -9,7 +9,6 @@ use super::{
 };
 use crate::KernelResult;
 use crate::error::KernelError;
-#[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::table_features::TableFeature;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::utils::require;
@@ -170,5 +169,25 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
                 "manifest commit state missing after initialization",
             )),
         }
+    }
+
+    /// Requires an existing table with deletion vector writes enabled.
+    pub(super) fn ensure_deletion_vectors_enabled(&self) -> KernelResult<()> {
+        if self.is_create_table() {
+            return Err(KernelError::generic(
+                "Deletion vector operations require an existing table",
+            ));
+        }
+        if !self
+            .effective_table_config
+            .is_feature_enabled(&TableFeature::DeletionVectors)
+        {
+            return Err(KernelError::unsupported(
+                "Deletion vector writes require reader version 3, writer version 7, the \
+                 'deletionVectors' feature in both reader and writer features, and the \
+                 `delta.enableDeletionVectors` table property set to `true`",
+            ));
+        }
+        Ok(())
     }
 }

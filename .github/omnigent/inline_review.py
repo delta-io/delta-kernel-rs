@@ -8,9 +8,11 @@ from collections import Counter
 from typing import Any
 
 from review_diff import HUNK_HEADER, file_sections
-from review_publish import FINDING_SEVERITIES, parse_finding_id
+from review_publish import FINDING_LABELS, FINDING_SEVERITIES, parse_finding_id
 from reviewer_result import decode_json, validate_coordinates
 
+PRIOR_COMMENT_LABEL = "Prior comment ID"
+PRIOR_COMMENT_ID = re.compile(r"[1-9][0-9]*")
 RULE_CITATION_RE = re.compile(r"Rule: rule_[0-9]{2,}")
 _FORBIDDEN = re.compile(r"[\x00-\x08\x0b-\x1f\ud800-\udfff]|<!--\s*ai[-_]review[-_]", re.I)
 _MAX_REPORT_CHARS = 60_000
@@ -21,7 +23,7 @@ def validate_report(text: str) -> dict[str, Any]:
     """Reject the entire extracted response if any record is invalid.
 
     GitHub placement is a separate decision. A well-formed coordinate outside the placement
-    patches still carries useful evidence for a Conversation comment.
+    patches still carries useful evidence for a file-level thread.
     """
     _validate_text(text, "report")
     try:
@@ -37,10 +39,17 @@ def validate_report(text: str) -> dict[str, Any]:
 
     counts = Counter()
     for index, finding in enumerate(report["findings"]):
-        if not isinstance(finding, dict) or finding.keys() != {
+        if not isinstance(finding, dict) or finding.keys() - {"target", "prior_comment_id"} != {
             "id", "path", "line", "side", "body"
         }:
             raise ValueError("Invalid finding fields")
+        if "target" in finding and finding["target"] not in ("title", "description"):
+            raise ValueError("Invalid PR text target")
+        if "prior_comment_id" in finding and (
+            not isinstance(finding["prior_comment_id"], str)
+            or not PRIOR_COMMENT_ID.fullmatch(finding["prior_comment_id"])
+        ):
+            raise ValueError("Invalid prior comment ID")
         severity, number = parse_finding_id(finding["id"])
         counts[severity] += 1
         if number != str(counts[severity]):
@@ -85,7 +94,7 @@ def inline_prompt_instructions(marker: str) -> str:
     }
     return f"""
 For a completed review, return one JSON object between the exact markers below. Put each
-marker on its own line, first and last in your response. Use exactly the keys shown in this
+marker on its own line, first and last in your response. Use the keys shown in this
 example. Do not add a Markdown report, a code fence around the object or a second copy.
 
 <!-- AI_REVIEW_START_{marker} -->
@@ -94,11 +103,18 @@ example. Do not add a Markdown report, a code fence around the object or a secon
 
 Write a nonempty assessment of review scope, conclusions and coverage gaps. Keep both arrays,
 using [] for an empty group. Include each retained finding exactly once.
+The assessment is informational. Put every request, suggestion and question in findings.
+Use Question1, Question2, etc. for questions requiring human input. For a request about the
+PR title or description alone, add "target": "title" or "target": "description" to the
+finding. Omit target for code, file and test changes, even when the PR text mentions them.
+History IDs are advisory. Copy the {PRIOR_COMMENT_LABEL} into "prior_comment_id" as a decimal
+string only for the same issue at the same severity, path and current RIGHT line as the
+prior comment. Omit it for new or uncertain matches and PR text.
 
-- findings: encode severity in the ID ({", ".join(prefix + "1" for prefix in FINDING_SEVERITIES)}).
+- findings: encode the label in the ID ({", ".join(prefix + "1" for prefix in FINDING_LABELS)}).
   Use a repository-relative path without backticks, a positive integer line and RIGHT for added
-  or context lines on the head, LEFT for deleted lines on the old side. Use three nulls for PR
-  text or if no changed-line location fits. Preserve the actual evidence location in the body.
+  or context lines on the head, LEFT for deleted lines on the old side. Use three nulls if no relevant
+  location fits. Preserve the actual evidence location in the body.
 - out_of_scope: use OutOfScope1, OutOfScope2, etc. Choose the severity from
   {", ".join(FINDING_SEVERITIES.values())}. Include the location and scope rationale in the body.
 

@@ -4,9 +4,11 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use delta_kernel::arrow::array::RecordBatch;
+use delta_kernel::arrow::array::{Array as _, AsArray as _, RecordBatch};
+use delta_kernel::arrow::datatypes::Int64Type;
 use delta_kernel::commit_range::{CommitAction, CommitOrdering, CommitRange, DeltaAction};
 use delta_kernel::engine::arrow_data::EngineDataArrowExt as _;
+use delta_kernel::schema::schema_ref;
 use delta_kernel::{Engine, KernelResult, Result, Snapshot, Version};
 use test_utils::create_default_engine;
 use url::Url;
@@ -80,5 +82,35 @@ fn reads_all_commits_in_requested_order(
         assert_eq!(counts, expected_counts, "v={version} action counts");
     }
 
+    Ok(())
+}
+
+#[test]
+fn reads_commit_info_keys_outside_kernel_schema() -> KernelResult<(), Box<dyn Error>> {
+    let (url, engine) = setup_test("./tests/data/table-with-dv-small")?;
+    let range = CommitRange::builder_for(url.as_str(), 1)
+        .with_end_version(1)
+        .build(engine.as_ref())?;
+    let schema = schema_ref! {
+        nullable "isolationLevel": STRING,
+        nullable "readVersion": LONG,
+    };
+
+    let actions = [DeltaAction::CommitInfo {
+        read_schema: Some(schema),
+    }];
+    let mut commits = range.commits(engine.clone(), None, &actions)?;
+    let commit = commits.next().ok_or("no commit")??;
+    let mut batches = commit.get_actions(engine.as_ref())?;
+    let batch: RecordBatch = batches.next().ok_or("no batch")??.try_into_record_batch()?;
+
+    let commit_info = batch.column(0).as_struct();
+    let isolation_level = commit_info.column(0).as_string::<i32>();
+    assert_eq!(isolation_level.value(0), "WriteSerializable");
+    assert_eq!(
+        commit_info.column(1).as_primitive::<Int64Type>().value(0),
+        0
+    );
+    assert!(!commit_info.column(1).is_null(0));
     Ok(())
 }

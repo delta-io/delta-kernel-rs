@@ -8,7 +8,7 @@ from typing import Literal
 
 from omnigent_client import tool
 
-Repository = Literal["pr", "delta", "guidance", "patch"]
+Repository = Literal["pr", "delta", "iceberg", "guidance", "patch"]
 
 
 def _implementation():
@@ -30,7 +30,7 @@ def list_source_files(
     """List files recursively below a source-tree path.
 
     Args:
-        repository: PR checkout, Delta reference, trusted guidance or effective PR patch.
+        repository: PR checkout, Delta reference, Iceberg spec reference, trusted guidance or effective PR patch.
         path: Optional repository-relative file or directory. Patch exposes only pr_diff.txt.
         max_entries: Maximum paths to return, from 1 through 1000.
     """

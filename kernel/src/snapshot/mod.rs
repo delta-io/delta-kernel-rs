@@ -710,12 +710,14 @@ impl Snapshot {
     /// Appends the newly committed file to this snapshot's log segment and bumps the version,
     /// producing a post-commit snapshot without a full log replay from storage.
     ///
-    /// The `crc_delta` captures the CRC-relevant changes from the committed transaction
-    /// (file stats, domain metadata, ICT, etc.). If this snapshot had a CRC at its version,
-    /// the delta is applied to produce a precomputed in-memory CRC for the new version,
-    /// avoiding re-reading metadata from storage. A stale base is carried forward unchanged;
-    /// no CRC stays no CRC. CREATE TABLE handles CRC construction separately in
-    /// `Transaction::into_committed`.
+    /// `post_commit_config` must contain the exact protocol and metadata at the committed version,
+    /// retaining the read snapshot's values for actions the commit did not emit. Only its version
+    /// is advanced here.
+    ///
+    /// When `crc_delta` is provided and this snapshot has a CRC at its version, the delta advances
+    /// that CRC to the committed version. Otherwise, any base CRC is carried forward unchanged
+    /// and metadata reads replay the log as needed. CREATE TABLE handles CRC construction
+    /// separately in `Transaction::into_committed`.
     ///
     /// `checkpoint_action` is the `checkpoint` action the commit wrote, if any; it becomes the
     /// post-commit snapshot's latest checkpoint action. Without one, the latest action is unchanged
@@ -723,7 +725,8 @@ impl Snapshot {
     pub(crate) fn new_post_commit(
         &self,
         commit: ParsedLogPath,
-        crc_delta: CrcDelta,
+        post_commit_config: &TableConfiguration,
+        crc_delta: Option<CrcDelta>,
         #[cfg(feature = "adaptive-metadata-in-dev")] checkpoint_action: Option<CheckpointAction>,
     ) -> Result<Self> {
         require!(
@@ -744,27 +747,25 @@ impl Snapshot {
             )))
         );
 
-        let new_table_configuration = TableConfiguration::new_post_commit(
-            self.table_configuration(),
-            new_version,
-            crc_delta.metadata.clone(),
-            crc_delta.protocol.clone(),
-        )?;
+        let new_table_configuration = post_commit_config.clone_at_version(new_version);
 
         let new_log_segment = self.log_segment.new_with_commit_appended(commit)?;
 
-        // The transaction wrote this value into the new commit's commitInfo.
+        // Without a delta, the committed lastManifestCommit must be resolved from the log.
         #[cfg(feature = "adaptive-metadata-in-dev")]
-        let last_manifest_commit =
-            LastManifestCommitResolution::Resolved(crc_delta.last_manifest_commit.clone());
+        let last_manifest_commit = crc_delta
+            .as_ref()
+            .map_or(LastManifestCommitResolution::Unresolved, |delta| {
+                LastManifestCommitResolution::Resolved(delta.last_manifest_commit.clone())
+            });
 
-        // `crc_delta` covers what the transaction committed, so it advances an at-version CRC;
-        // a stale base is carried forward unadvanced.
-        let new_crc = match self.crc_at_version() {
-            Some(base) => Some(Arc::new(
-                base.as_ref().clone().apply(crc_delta, new_version),
-            )),
-            None => self.base_crc().cloned(),
+        // A delta advances an at-version CRC. Without a delta, or with a stale base,
+        // the base CRC is carried forward unadvanced.
+        let new_crc = match (self.crc_at_version(), crc_delta) {
+            (Some(base), Some(delta)) => {
+                Some(Arc::new(base.as_ref().clone().apply(delta, new_version)))
+            }
+            _ => self.base_crc().cloned(),
         };
 
         let new_crc = Self::validate_configuration_and_crc(
@@ -2018,10 +2019,10 @@ impl Snapshot {
     ///
     /// If a checkpoint already exists at this version, returns
     /// [`CheckpointWriteResult::AlreadyExists`] with the original snapshot unchanged.
-    /// Otherwise, writes a checkpoint parquet file and the `_last_checkpoint` file and returns
-    /// [`CheckpointWriteResult::Written`] with an updated [`SnapshotRef`] whose log segment
-    /// reflects the new checkpoint. Commits and compaction files subsumed by the checkpoint are
-    /// dropped from the returned snapshot.
+    /// Otherwise, writes the checkpoint and returns [`CheckpointWriteResult::Written`] with
+    /// an updated [`SnapshotRef`]. The returned snapshot drops commits and compaction files
+    /// covered by the checkpoint. Kernel publishes `_last_checkpoint` unless the snapshot
+    /// already observed a newer hint. In that case the returned snapshot keeps the newer hint.
     ///
     /// # Parameters
     /// - `engine`: Engine for data processing and I/O
@@ -2168,7 +2169,7 @@ impl Snapshot {
         );
         // TODO(#3828): Report separate outcome and duration metrics for `_last_checkpoint`
         // publication.
-        writer.finalize(engine, &info.last_checkpoint_stats)?;
+        writer.write_last_checkpoint(engine, &info.last_checkpoint_stats, info.v2_checkpoint)?;
 
         let checkpoint_log_path = ParsedLogPath::new(info.file_meta).ok_or_else(|| {
             KernelError::internal_error("Checkpoint path could not be parsed as a log path")
@@ -2379,6 +2380,7 @@ async fn commit(
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::num::NonZeroU64;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -4014,78 +4016,83 @@ mod tests {
         assert_eq!(snap.version(), 2);
     }
 
-    #[test]
-    fn test_new_post_commit_simple() {
-        // GIVEN
+    #[rstest]
+    fn test_new_post_commit_simple(#[values(false, true)] with_crc_delta: bool) {
+        // GIVEN: A snapshot without a CRC and an optional delta for the next commit.
         let path = std::fs::canonicalize(PathBuf::from("./tests/data/basic_partitioned/")).unwrap();
         let url = url::Url::from_directory_path(path).unwrap();
         let engine = SyncEngine::new();
         let base_snapshot = Snapshot::builder_for(url.clone()).build(&engine).unwrap();
         let next_version = base_snapshot.version() + 1;
 
-        // WHEN
+        // WHEN: The commit is appended without reading it from storage.
         let fake_new_commit = ParsedLogPath::create_parsed_published_commit(&url, next_version);
         let post_commit_snapshot = base_snapshot
             .new_post_commit(
                 fake_new_commit,
-                CrcDelta::default(),
+                base_snapshot.table_configuration(),
+                with_crc_delta.then(CrcDelta::default),
                 #[cfg(feature = "adaptive-metadata-in-dev")]
                 None,
             )
             .unwrap();
 
-        // THEN
+        // THEN: Both paths advance the snapshot without inventing a CRC.
         assert_eq!(post_commit_snapshot.version(), next_version);
         assert_eq!(post_commit_snapshot.log_segment().end_version, next_version);
+        assert!(post_commit_snapshot.is_built_as_latest());
+        assert!(post_commit_snapshot.base_crc().is_none());
     }
 
-    // A post-commit snapshot built from a parent holding a stale base (not an at-version CRC)
-    // keeps that base rather than dropping it: the single-commit delta can't advance it, but
-    // retaining it lets a later write reuse the parsed CRC.
-    #[test]
-    fn test_new_post_commit_from_stale_base_keeps_base() {
+    #[rstest]
+    fn test_new_post_commit_advances_crc_only_with_delta_and_current_base(
+        #[values(0, 1)] crc_version: Version,
+        #[values(false, true)] with_crc_delta: bool,
+    ) {
+        // GIVEN: A version-one snapshot with a stale or current CRC.
         let path =
             std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
         let url = url::Url::from_directory_path(path).unwrap();
         let engine = SyncEngine::new();
 
-        // Rebuild the v1 snapshot so it holds a stale CRC@0 (base only, not at-version).
         let built = Snapshot::builder_for(url.clone())
             .at_version(1)
             .build(&engine)
             .unwrap();
-        let stale_crc = Arc::new(Crc {
-            version: 0,
+        let base_crc = Arc::new(Crc {
+            version: crc_version,
             ..Default::default()
         });
         let parent = Snapshot::new_with_crc(
             built.log_segment().clone(),
             built.table_configuration().clone(),
-            Some(stale_crc),
+            Some(base_crc.clone()),
             false, /* built_as_latest */
             false, /* skipped_new_checkpoints */
         )
         .unwrap();
-        assert!(parent.crc_at_version().is_none());
-        assert_eq!(parent.base_crc().map(|c| c.version), Some(0));
-
+        // WHEN: The next commit is appended with or without a CRC delta.
         let commit = ParsedLogPath::create_parsed_published_commit(&url, 2);
         let post = parent
             .new_post_commit(
                 commit,
-                CrcDelta::default(),
+                parent.table_configuration(),
+                with_crc_delta.then(CrcDelta::default),
                 #[cfg(feature = "adaptive-metadata-in-dev")]
                 None,
             )
             .unwrap();
 
+        // THEN: Only a delta on a current CRC can advance it; other cases retain the replay base.
         assert_eq!(post.version(), 2);
-        assert!(post.crc_at_version().is_none());
-        assert_eq!(
-            post.base_crc().map(|c| c.version),
-            Some(0),
-            "the stale base must be carried forward, not dropped"
-        );
+        if with_crc_delta && crc_version == 1 {
+            assert_eq!(post.crc_at_version().unwrap().version, 2);
+        } else {
+            assert!(post.crc_at_version().is_none());
+            assert!(Arc::ptr_eq(post.base_crc().unwrap(), &base_crc));
+        }
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        assert_eq!(post.last_manifest_commit.get().is_some(), with_crc_delta);
     }
 
     #[test]
@@ -4388,6 +4395,63 @@ mod tests {
         Snapshot::new(new_log_segment, baseline.table_configuration().clone()).unwrap()
     }
 
+    #[test]
+    fn scheduling_does_not_compare_v1_totals_with_root_size() {
+        // GIVEN: A V1 hint reports total bytes without a separate root size.
+        let table = TestTableBuilder::new()
+            .with_log_state(LogState::with_latest_version(1).with_checkpoint_at([1]))
+            .build()
+            .unwrap();
+        let engine = SyncEngine::new_with_store(table.store().clone());
+        let snapshot = Snapshot::builder_for(table.table_root())
+            .build(&engine)
+            .unwrap();
+        // WHEN: The listed root size changes.
+        let conflicting = snapshot_with_extra_files(&snapshot, |files, _| {
+            files.checkpoint_parts[0].location.size += 1;
+        });
+        // THEN: Scheduling accepts the V1 hint despite the changed listing.
+        let last_checkpoint_hint = conflicting
+            .reader()
+            .get_last_checkpoint_hint(&engine)
+            .unwrap()
+            .unwrap();
+        assert!(last_checkpoint_hint.v2_checkpoint.is_none());
+        assert!(last_checkpoint_hint.size_in_bytes.is_some());
+    }
+
+    #[test]
+    fn last_checkpoint_hint_matches_uuid_by_version_and_filename() {
+        // GIVEN: A snapshot with a UUID checkpoint and a matching hint.
+        let (table_root, _dir) =
+            crate::unit_test_utils::copy_test_table("v2-parquet-sidecars-struct-stats-only")
+                .unwrap();
+        let engine = SyncEngine::new();
+        let snapshot = Snapshot::builder_for(&table_root).build(&engine).unwrap();
+        let reader = snapshot.reader();
+        let mut stored_hint = snapshot.log_segment().checkpoint_hint().unwrap().clone();
+        let last_checkpoint_path = table_root
+            .to_file_path()
+            .unwrap()
+            .join("_delta_log/_last_checkpoint");
+
+        // WHEN: The stored size and part count conflict with the listing.
+        stored_hint.checksum = None;
+        stored_hint.parts = Some(2);
+        stored_hint.v2_checkpoint.as_mut().unwrap().size_in_bytes = Some(0);
+        std::fs::write(&last_checkpoint_path, stored_hint.to_json_bytes()).unwrap();
+
+        // THEN: The getter accepts the same UUID but rejects another at the same version.
+        let matching = reader.get_last_checkpoint_hint(&engine).unwrap();
+        assert_eq!(matching.as_ref(), Some(&stored_hint));
+        stored_hint.v2_checkpoint.as_mut().unwrap().path =
+            ParsedLogPath::new_uuid_parquet_checkpoint(&table_root, stored_hint.version)
+                .unwrap()
+                .filename;
+        std::fs::write(last_checkpoint_path, stored_hint.to_json_bytes()).unwrap();
+        assert!(reader.get_last_checkpoint_hint(&engine).unwrap().is_none());
+    }
+
     #[rstest]
     fn log_segment_stats_survives_snapshot_hint_and_incremental_update(
         #[values(None, Some(1), Some(3))] checkpoint: Option<u64>,
@@ -4431,5 +4495,72 @@ mod tests {
             .unwrap();
         let updated = Snapshot::builder_from(earlier).build(&engine).unwrap();
         assert_eq!(updated.log_segment_stats().unwrap(), expected);
+    }
+
+    // Commits v0..=v12 with a `_last_checkpoint` hint naming v10. Each case searches backward for
+    // the v2 checkpoint: one window at the default size, one window per version at size 1.
+    //   target_older_than_hint: checkpoints at v2 and v10. The hint is newer than the v5 target,
+    //     so the search runs from v5 down to v2: three more listings at size 1.
+    //   missing_hinted_checkpoint: a checkpoint only at v2, with the hint overwritten to name v10.
+    //     The latest build recovers by searching from v9 down to v2: seven more listings at size 1.
+    #[rstest]
+    #[case::target_older_than_hint(vec![2, 10], None, Some(5), 5, 3)]
+    #[case::missing_hinted_checkpoint(vec![2], Some(10), None, 12, 7)]
+    fn checkpoint_search_batch_size_controls_backward_search_listings(
+        #[case] checkpoints: Vec<Version>,
+        #[case] overwritten_hint_version: Option<Version>,
+        #[case] target_version: Option<Version>,
+        #[case] expected_version: Version,
+        #[case] extra_listings_at_size_one: u64,
+    ) {
+        // GIVEN commits v0..=v12 with the case's checkpoints and `_last_checkpoint` hint, built
+        // with an optional search window and counted storage operations
+        let table = TestTableBuilder::new()
+            .with_log_state(LogState::with_latest_version(12).with_checkpoint_at(checkpoints))
+            .build()
+            .unwrap();
+        if let Some(version) = overwritten_hint_version {
+            let hint = LastCheckpointHint {
+                version,
+                size: 1,
+                ..Default::default()
+            };
+            let hint_path = Url::parse(table.table_root())
+                .unwrap()
+                .join("_delta_log/_last_checkpoint")
+                .unwrap();
+            SyncEngine::new_with_store(table.store().clone())
+                .storage_handler()
+                .put(&hint_path, hint.to_json_bytes().into(), true)
+                .unwrap();
+        }
+        let build = |batch_size: Option<u64>| {
+            let engine =
+                CountingEngine::new(Arc::new(SyncEngine::new_with_store(table.store().clone())));
+            let mut builder = Snapshot::builder_for(table.table_root());
+            if let Some(version) = target_version {
+                builder = builder.at_version(version);
+            }
+            if let Some(batch_size) = batch_size {
+                builder =
+                    builder.with_checkpoint_search_batch_size(NonZeroU64::new(batch_size).unwrap());
+            }
+            let snapshot = builder.build(&engine).unwrap();
+            (snapshot, engine.storage.op_count())
+        };
+
+        // WHEN building with the default window and with a window of 1
+        let (default_snapshot, default_storage_ops) = build(None);
+        let (small_snapshot, small_storage_ops) = build(Some(1));
+
+        // THEN both use the v2 checkpoint, and the window of 1 costs one listing per extra version
+        for snapshot in [&default_snapshot, &small_snapshot] {
+            assert_eq!(snapshot.version(), expected_version);
+            assert_eq!(snapshot.log_segment().checkpoint_version, Some(2));
+        }
+        assert_eq!(
+            small_storage_ops,
+            default_storage_ops + extra_listings_at_size_one
+        );
     }
 }

@@ -7,7 +7,12 @@ use delta_kernel::checkpoint::CheckpointSpec;
 #[cfg(feature = "declarative-plans")]
 use delta_kernel::engine::sync::SyncEngine;
 use delta_kernel::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use test_utils::{create_table_and_load_snapshot, test_table_setup_mt, write_batch_to_table};
+use rstest::rstest;
+use test_utils::rstest_reuse::apply;
+use test_utils::{
+    TransactionTestHelper, create_table_and_load_snapshot, test_all_txn_modes, test_table_setup_mt,
+    write_batch_to_table,
+};
 
 use crate::common::write_utils::{
     get_simple_schema, load_existing_single_file_checkpoint_path, simple_id_batch,
@@ -15,12 +20,13 @@ use crate::common::write_utils::{
 
 /// Both public writers produce V1 Parquet without a `checkpointMetadata` column.
 /// The imperative path accepts either its default or an explicit V1 selection.
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 #[case::none(None, false)]
 #[case::v1(Some(CheckpointSpec::V1), false)]
 #[cfg_attr(feature = "declarative-plans", case::declarative(None, true))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_snapshot_checkpoint_on_v1_table(
+    helper: impl TransactionTestHelper,
     #[case] spec: Option<CheckpointSpec>,
     #[case] declarative: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -28,9 +34,10 @@ async fn test_snapshot_checkpoint_on_v1_table(
     let schema = get_simple_schema();
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let mut snapshot =
-        create_table_and_load_snapshot(&table_path, schema.clone(), engine.as_ref(), &[])?;
+        create_table_and_load_snapshot(&helper, &table_path, schema.clone(), engine.as_ref(), &[])?;
 
     snapshot = write_batch_to_table(
+        &helper,
         &snapshot,
         engine.as_ref(),
         simple_id_batch(&schema, vec![1, 2]),

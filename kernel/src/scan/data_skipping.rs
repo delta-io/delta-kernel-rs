@@ -527,7 +527,7 @@ fn is_partition_value_reference(expr: &Expr) -> bool {
 /// Must accept no more than `MinMaxStatsTransform` does. Otherwise the predicate creator emits refs
 /// to min/max fields the stats schema doesn't contain. Accepting less is fine: a caller may admit
 /// a VARIANT leaf to the schema, but no kernel predicate can reference it.
-fn has_min_max_stats(data_type: &DataType) -> bool {
+pub(crate) fn has_min_max_stats(data_type: &DataType) -> bool {
     matches!(data_type, DataType::Primitive(ptype) if is_skipping_eligible_datatype(ptype))
 }
 

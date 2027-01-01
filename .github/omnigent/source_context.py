@@ -9,13 +9,14 @@ from typing import Iterator, Literal, get_args
 
 from review_events import guide_key, record
 
-Repository = Literal["pr", "delta", "guidance", "patch"]
+Repository = Literal["pr", "delta", "iceberg", "guidance", "patch"]
 REPOSITORIES = get_args(Repository)
 SOURCE_TOOLS = frozenset({"read_source_file", "search_source_code", "list_source_files"})
 
 _ROOT_ENV = {
     "pr": "PR_SOURCE_ROOT",
     "delta": "DELTA_SOURCE_ROOT",
+    "iceberg": "ICEBERG_SOURCE_ROOT",
     "guidance": "GUIDANCE_SOURCE_ROOT",
 }
 _MAX_FILE_BYTES = 2_000_000
@@ -27,7 +28,7 @@ _MAX_SCANNED_FILES = 20_000
 def _source_root(repository: Repository) -> Path:
     env_name = _ROOT_ENV.get(repository)
     if env_name is None:
-        raise ValueError("repository must be 'pr', 'delta', 'guidance', or 'patch'")
+        raise ValueError("repository must be 'pr', 'delta', 'iceberg', 'guidance', or 'patch'")
     raw_root = os.environ.get(env_name)
     if not raw_root:
         raise ValueError(f"{env_name} is not configured")
@@ -153,7 +154,7 @@ def read_source_file(
     and report missing lines. An oversized line error names the next line you can request.
 
     Args:
-        repository: PR checkout, Delta reference, trusted guidance or effective PR patch.
+        repository: PR checkout, Delta reference, Iceberg spec reference, trusted guidance or effective PR patch.
         path: Repository-relative POSIX path to a text file. For patch, use pr_diff.txt.
         start_line: First line to return, using one-based numbering.
         line_count: Number of lines to return, from 1 through 1000.
@@ -246,7 +247,7 @@ def list_source_files(
     """List files recursively below a source-tree path.
 
     Args:
-        repository: PR checkout, Delta reference, trusted guidance or effective PR patch.
+        repository: PR checkout, Delta reference, Iceberg spec reference, trusted guidance or effective PR patch.
         path: Optional repository-relative file or directory. Patch exposes only pr_diff.txt.
         max_entries: Maximum paths to return, from 1 through 1000.
     """
@@ -273,7 +274,7 @@ def search_source_code(
     """Search source text for a fixed, case-sensitive string.
 
     Args:
-        repository: PR checkout, Delta reference, trusted guidance or effective PR patch.
+        repository: PR checkout, Delta reference, Iceberg spec reference, trusted guidance or effective PR patch.
         query: Fixed text to find; regular expressions are not accepted.
         path: Optional repository-relative file or directory. Patch exposes only pr_diff.txt.
         max_results: Maximum matching lines to return, from 1 through 500.

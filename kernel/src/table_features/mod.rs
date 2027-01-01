@@ -1254,8 +1254,9 @@ pub(crate) fn check_reader_version_range(protocol: &Protocol) -> KernelResult<()
     );
     if protocol.min_reader_version() > MAX_VALID_READER_VERSION {
         return Err(KernelError::unsupported(format!(
-            "Unsupported minimum reader version {}",
-            protocol.min_reader_version()
+            "Unsupported minimum reader version {} (table minimum writer version {})",
+            protocol.min_reader_version(),
+            protocol.min_writer_version()
         )));
     }
     Ok(())
@@ -1441,6 +1442,23 @@ mod tests {
                 "expected Unsupported, got: {result:?}"
             ),
         }
+    }
+
+    #[rstest]
+    #[case::writer_v2(2)]
+    #[case::writer_v5(5)]
+    fn too_high_reader_version_error_reports_table_writer_version(#[case] writer: i32) {
+        let protocol = Protocol::try_new_legacy(4, writer).unwrap();
+        let expected =
+            format!("Unsupported minimum reader version 4 (table minimum writer version {writer})");
+        let error = check_reader_version_range(&protocol).expect_err("reader 4 must be rejected");
+        assert!(
+            matches!(
+                error.without_backtrace(),
+                KernelError::Unsupported(message) if *message == expected
+            ),
+            "expected Unsupported({expected:?}), got: {error:?}"
+        );
     }
 
     #[test]

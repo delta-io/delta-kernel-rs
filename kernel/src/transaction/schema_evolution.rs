@@ -7,10 +7,12 @@ use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
 
-use crate::error::KernelError;
+use crate::error::{DeltaError, KernelError};
 use crate::expressions::ColumnName;
 use crate::schema::validation::validate_schema;
-use crate::schema::{ColumnMetadataKey, DataType, SchemaRef, StructField, StructType};
+use crate::schema::{
+    ColumnMetadataKey, DataType, SchemaRef, StructField, StructPathError, StructType,
+};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnMappingMode, TableFeature, find_max_column_id_in_schema,
@@ -55,17 +57,19 @@ impl SchemaOperation {
     }
 }
 
-fn add_field(parent: &mut StructType, field: StructField, parent_path: String) -> KernelResult<()> {
+fn add_field(parent: &mut StructType, field: StructField, parent_path: ColumnName) -> Result<()> {
     let lowered = field.name().to_lowercase();
     if parent
         .fields()
         .any(|existing| existing.name().to_lowercase() == lowered)
     {
-        return Err(KernelError::schema(format!(
+        let source = KernelError::schema(format!(
             "Cannot add column '{}' under {}: a column with that name already exists",
             field.name(),
             parent_path,
-        )));
+        ));
+        let column = parent_path.join(&ColumnName::new([field.name()]));
+        return Err(DeltaError::duplicate_added_column(&column, Some(Box::new(source))).into());
     }
     parent
         .field_map_mut()
@@ -134,7 +138,7 @@ pub(crate) fn apply_schema_operations(
     column_mapping_mode: ColumnMappingMode,
     current_max_column_id: Option<i64>,
     cdf_enabled: bool,
-) -> KernelResult<SchemaEvolutionResult> {
+) -> Result<SchemaEvolutionResult> {
     let cm_enabled = column_mapping_mode != ColumnMappingMode::None;
 
     // Reject a persisted seed that already violates the protocol's 32-bit non-negative bound
@@ -173,7 +177,7 @@ pub(crate) fn apply_schema_operations(
                     return Err(KernelError::schema(format!(
                         "Cannot add column '{}': metadata columns are not allowed in a table schema",
                         field.name()
-                    )));
+                    )).into());
                 }
                 if !matches!(field.data_type, DataType::Primitive(_)) {
                     StructType::ensure_no_metadata_columns_in_field(&field)?;
@@ -182,21 +186,24 @@ pub(crate) fn apply_schema_operations(
                 // nullable so existing data files can return NULL for the new column)
                 // NOTE: non-nullable columns depend on invariants feature
                 if !field.is_nullable() {
-                    return Err(KernelError::schema(format!(
+                    let source = KernelError::schema(format!(
                         "Cannot add non-nullable column '{}'. Added columns must be nullable \
                          because existing data files do not contain this column.",
                         field.name()
-                    )));
+                    ));
+                    let column = parent
+                        .unwrap_or_else(|| ColumnName::new(Vec::<String>::new()))
+                        .join(&ColumnName::new([field.name()]));
+                    return Err(DeltaError::cannot_add_non_nullable_column(
+                        &column,
+                        Some(Box::new(source)),
+                    )
+                    .into());
                 }
                 // TODO: Reject caller-supplied column mapping IDs and physical names recursively.
                 // Preserving them can reuse a dropped column's historical identity.
                 let field = if cm_enabled {
-                    let id = max_id.as_mut().ok_or_else(|| {
-                        KernelError::invalid_protocol(
-                            "Column mapping is enabled but delta.columnMapping.maxColumnId \
-                             is not set in table properties",
-                        )
-                    })?;
+                    let id = max_id.as_mut().ok_or_else(missing_max_column_id)?;
                     // ALTER TABLE doesn't support icebergCompatV3 yet, so the new field never
                     // gets `delta.columnMapping.nested.ids` here. Tracking issue:
                     // <https://github.com/delta-io/delta-kernel-rs/issues/2492>
@@ -211,7 +218,7 @@ pub(crate) fn apply_schema_operations(
                 add_field(
                     root.struct_at_path(parent_path)?,
                     field,
-                    ColumnName::new(parent_path).to_string(),
+                    ColumnName::new(parent_path),
                 )?;
             }
             SchemaOperation::SetNullable { column } => {
@@ -219,16 +226,32 @@ pub(crate) fn apply_schema_operations(
                     .path()
                     .split_last()
                     .ok_or_else(|| KernelError::generic("empty column path"))?;
-                set_field_nullable(root.struct_at_path(parent)?, leaf).map_err(|e| {
-                    KernelError::generic(format!("Cannot set nullable on column '{column}': {e}"))
-                })?;
+                let result = match root.resolve_struct_path(parent) {
+                    Ok(parent) => set_field_nullable(parent, leaf).map_err(|error| {
+                        // TODO(#3421): Remove the legacy Generic source after the error migration.
+                        KernelError::generic(format!(
+                            "Cannot set nullable on column '{column}': {error}"
+                        ))
+                    }),
+                    Err(StructPathError::MissingField(source)) => Err(source),
+                    Err(StructPathError::InvalidTraversal(source)) => return Err(source.into()),
+                };
+                if let Err(source) = result {
+                    return Err(DeltaError::column_not_found_in_schema(
+                        &column.to_string(),
+                        root.struct_at_path(&[])?,
+                        Some(Box::new(source)),
+                    )
+                    .into());
+                }
             }
         }
 
         let DataType::Struct(updated_schema) = root else {
             return Err(KernelError::internal_error(
                 "schema root changed type during schema evolution",
-            ));
+            )
+            .into());
         };
         schema = *updated_schema;
     }
@@ -243,7 +266,8 @@ pub(crate) fn apply_schema_operations(
         Ordering::Less => {
             return Err(KernelError::internal_error(
                 "max column ID went backwards during schema evolution",
-            ));
+            )
+            .into());
         }
     };
     Ok(SchemaEvolutionResult {
@@ -320,6 +344,14 @@ fn build_evolved_table_config(
     TableConfiguration::try_new_with_schema(table_config, evolved_metadata, evolved_schema)
 }
 
+fn missing_max_column_id() -> DeltaError {
+    let source = KernelError::invalid_protocol(
+        "Column mapping is enabled but delta.columnMapping.maxColumnId is not set \
+         in table properties",
+    );
+    DeltaError::column_mapping_max_column_id_not_set(Some(Box::new(source)))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -327,10 +359,14 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::Error;
     use crate::expressions::{ColumnName, column_name};
     use crate::schema::{
         ArrayType, ColumnMetadataKey, DataType, MapType, MetadataColumnSpec, MetadataValue,
         StructField, StructType, schema,
+    };
+    use crate::unit_test_utils::{
+        MockProtocolBuilder, MockTableConfigurationBuilder, test_schema_flat_with_column_mapping,
     };
 
     fn simple_schema() -> StructType {
@@ -400,15 +436,88 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::top_level(None, "new")]
+    #[case::nested(Some(column_name!("address")), "address.new")]
+    fn non_nullable_added_column_reports_full_path(
+        #[case] parent: Option<ColumnName>,
+        #[case] expected: &str,
+    ) {
+        let error = apply_schema_operations(
+            nested_schema(),
+            vec![SchemaOperation::add_column(
+                parent,
+                StructField::not_null("new", DataType::STRING),
+            )],
+            ColumnMappingMode::None,
+            None,
+            false,
+        )
+        .unwrap_err();
+        let Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(
+            error.name(),
+            "DELTA_CANNOT_CHANGE_DATA_TYPE.ADD_NON_NULLABLE_COLUMN"
+        );
+        assert_eq!(error.parameters()[0].value(), expected);
+        let source = error.try_into_kernel_error().unwrap();
+        assert!(matches!(source.without_backtrace(), KernelError::Schema(_)));
+        assert!(
+            source
+                .to_string()
+                .contains("Cannot add non-nullable column 'new'")
+        );
+    }
+
+    #[rstest]
+    #[case::case_insensitive(simple_schema(), None, "NAME", "NAME")]
+    #[case::nested(nested_schema(), Some(column_name!("address")), "CITY", "address.CITY")]
+    #[case::quoted(
+        schema! { nullable "parent": { nullable "with.dot": STRING } },
+        Some(column_name!("parent")), "with.dot", "parent.`with.dot`",
+    )]
+    fn duplicate_added_column_preserves_logical_path_and_schema_source(
+        #[case] schema: StructType,
+        #[case] parent: Option<ColumnName>,
+        #[case] name: &str,
+        #[case] expected_path: &str,
+    ) {
+        let error = apply_schema_operations(
+            schema,
+            vec![SchemaOperation::add_column(
+                parent,
+                StructField::nullable(name, DataType::STRING),
+            )],
+            ColumnMappingMode::None,
+            None,
+            false,
+        )
+        .unwrap_err();
+        let Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_DUPLICATE_COLUMNS_FOUND.ADDING_COLUMNS");
+        assert_eq!(error.parameters()[0].value(), expected_path);
+        let source = error.try_into_kernel_error().unwrap();
+        assert!(matches!(source.without_backtrace(), KernelError::Schema(_)));
+        assert!(
+            source
+                .to_string()
+                .contains("a column with that name already exists")
+        );
+    }
+
     // === apply_schema_operations tests ===
 
     #[rstest]
-    #[case::dup_exact(simple_schema(), vec![add_col("name", true)], "already exists")]
-    #[case::dup_case_insensitive(simple_schema(), vec![add_col("Name", true)], "already exists")]
+    #[case::dup_exact(simple_schema(), vec![add_col("name", true)], "Found duplicate column(s)")]
+    #[case::dup_case_insensitive(simple_schema(), vec![add_col("Name", true)], "Found duplicate column(s)")]
     #[case::dup_within_batch(
         simple_schema(),
         vec![add_col("email", true), add_col("email", true)],
-        "already exists"
+        "Found duplicate column(s)"
     )]
     #[case::dup_nested_sibling(
         nested_schema(),
@@ -416,7 +525,7 @@ mod tests {
             column_name!("address"),
             StructField::nullable("city", DataType::STRING),
         )],
-        "already exists"
+        "Found duplicate column(s)"
     )]
     #[case::non_nullable(simple_schema(), vec![add_col("age", false)], "non-nullable")]
     #[case::invalid_parquet_char(
@@ -705,8 +814,59 @@ mod tests {
     }
 
     #[rstest]
-    #[case::nonexistent_column(column_name!("nonexistent"), "does not exist")]
+    #[case::top_level(column_name!("missing"), "missing", false)]
+    #[case::nested(column_name!("added.missing"), "added.missing", false)]
+    #[case::quoted(ColumnName::new(["added", "with.dot"]), "added.`with.dot`", false)]
+    #[case::missing_parent(column_name!("added.missing.child"), "added.missing.child", true)]
+    fn set_nullable_missing_column_reports_evolving_schema(
+        #[case] column: ColumnName,
+        #[case] expected_path: &str,
+        #[case] missing_parent: bool,
+    ) {
+        // GIVEN: an added struct changes the schema before SetNullable is applied.
+        let added = StructField::nullable("added", schema! { nullable "child": STRING });
+        let mut expected = simple_schema();
+        add_field(
+            &mut expected,
+            added.clone(),
+            ColumnName::new(Vec::<String>::new()),
+        )
+        .unwrap();
+        // WHEN: the next operation targets a missing column in that evolving schema.
+        let error = apply_schema_operations(
+            simple_schema(),
+            vec![
+                SchemaOperation::add_column(None, added),
+                SchemaOperation::SetNullable { column },
+            ],
+            ColumnMappingMode::None,
+            None,
+            false,
+        )
+        .unwrap_err();
+        // THEN: diagnostics include the full path, evolved schema, and original source.
+        let Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_COLUMN_NOT_FOUND_IN_SCHEMA");
+        assert_eq!(error.parameters()[0].value(), expected_path);
+        assert_eq!(error.parameters()[1].value(), expected.to_string());
+        let source = error.try_into_kernel_error().unwrap();
+        if missing_parent {
+            assert!(matches!(source.without_backtrace(), KernelError::Schema(_)));
+        } else {
+            assert!(matches!(
+                source.without_backtrace(),
+                KernelError::Generic(_)
+            ));
+            assert!(source.to_string().contains("Cannot set nullable on column"));
+        }
+        assert!(source.to_string().contains("does not exist"));
+    }
+
+    #[rstest]
     #[case::through_non_struct(column_name!("name.inner"), "not a struct")]
+    #[case::invalid_segment(column_name!("name.inner.child"), "does not match")]
     #[case::empty_path(ColumnName::new(Vec::<String>::new()), "empty column path")]
     fn set_nullable_fails(#[case] column: ColumnName, #[case] error_contains: &str) {
         let ops = vec![SchemaOperation::SetNullable { column }];
@@ -718,6 +878,7 @@ mod tests {
             false, /* cdf_enabled */
         )
         .unwrap_err();
+        assert!(matches!(&err, Error::Kernel(_)), "{err}");
         assert!(
             err.to_string().contains(error_contains),
             "expected error to contain '{error_contains}', got: {err}"
@@ -843,6 +1004,45 @@ mod tests {
         assert_eq!(names, vec!["alpha", "beta", "gamma"]);
     }
 
+    #[rstest]
+    fn missing_max_column_id_preserves_protocol_source(
+        #[values(ColumnMappingMode::Name, ColumnMappingMode::Id)] mode: ColumnMappingMode,
+        #[values(false, true)] replace_schema: bool,
+    ) {
+        // GIVEN: Column mapping is enabled but the table does not supply its maximum column ID.
+        let schema = test_schema_flat_with_column_mapping();
+        let config = MockTableConfigurationBuilder::new()
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features([TableFeature::ColumnMapping])
+                    .build(),
+            )
+            .with_column_mapping(mode)
+            .with_schema(schema.clone())
+            .build();
+        // WHEN: Either schema evolution route needs the missing property.
+        let error = if replace_schema {
+            evolve_to_target_schema(
+                &config, &schema, /* physical_clustering_columns */ None,
+            )
+        } else {
+            evolve_table_config(&config, vec![add_col("new", true)])
+        }
+        .unwrap_err();
+        // THEN: Both routes report the catalog condition with the original protocol error.
+        let Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_COLUMN_MAPPING_MAX_COLUMN_ID_NOT_SET");
+        assert_eq!(error.parameters()[0].value(), COLUMN_MAPPING_MAX_COLUMN_ID);
+        let source = error.try_into_kernel_error().unwrap();
+        assert!(matches!(
+            source.without_backtrace(),
+            KernelError::InvalidProtocol(_)
+        ));
+        assert!(source.to_string().contains("Column mapping is enabled but"));
+    }
+
     // === Column mapping tests ===
 
     #[rstest]
@@ -884,24 +1084,6 @@ mod tests {
         assert_eq!(get_cm_id(added), expected_id);
         assert!(get_physical_name(added).starts_with("col-"));
         assert_eq!(result.new_max_column_id, Some(expected_id));
-    }
-
-    #[test]
-    fn add_column_without_max_column_id_fails_when_mapping_enabled() {
-        let ops = vec![SchemaOperation::add_column(
-            None,
-            StructField::nullable("email", DataType::STRING),
-        )];
-        let err = apply_schema_operations(
-            simple_schema(),
-            ops,
-            ColumnMappingMode::Name,
-            None,
-            false, /* cdf_enabled */
-        )
-        .unwrap_err();
-        assert!(matches!(err, KernelError::InvalidProtocol(_)));
-        assert!(err.to_string().contains("maxColumnId"));
     }
 
     /// Multiple columns added in a single ALTER on a CM table: each must get a distinct ID
