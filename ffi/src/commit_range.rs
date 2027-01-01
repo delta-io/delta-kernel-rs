@@ -294,8 +294,9 @@ pub unsafe extern "C" fn free_commit_range(commit_range: Handle<SharedCommitRang
     unsafe { commit_range.drop_handle() }
 }
 
-/// FFI-safe mirror of the kernel's [`KernelDeltaAction`]: the Delta log action kinds a caller can
-/// request from [`commit_range_commits`].
+/// The Delta log action kinds a caller can request from [`commit_range_commits`]. Converts to
+/// [`KernelDeltaAction`]; `CommitInfoAction` selects kernel's default `commitInfo` fields, and a
+/// caller cannot pass its own schema.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeltaAction {
@@ -318,29 +319,12 @@ impl From<DeltaAction> for KernelDeltaAction {
             DeltaAction::RemoveAction => KernelDeltaAction::Remove,
             DeltaAction::MetadataAction => KernelDeltaAction::Metadata,
             DeltaAction::ProtocolAction => KernelDeltaAction::Protocol,
-            DeltaAction::CommitInfoAction => KernelDeltaAction::CommitInfo,
+            DeltaAction::CommitInfoAction => KernelDeltaAction::CommitInfo { read_schema: None },
             DeltaAction::CdcAction => KernelDeltaAction::Cdc,
             DeltaAction::DomainMetadataAction => KernelDeltaAction::DomainMetadata,
             DeltaAction::SetTxnAction => KernelDeltaAction::SetTxn,
             DeltaAction::CheckpointMetadataAction => KernelDeltaAction::CheckpointMetadata,
             DeltaAction::SidecarAction => KernelDeltaAction::Sidecar,
-        }
-    }
-}
-
-impl From<KernelDeltaAction> for DeltaAction {
-    fn from(value: KernelDeltaAction) -> Self {
-        match value {
-            KernelDeltaAction::Add => DeltaAction::AddAction,
-            KernelDeltaAction::Remove => DeltaAction::RemoveAction,
-            KernelDeltaAction::Metadata => DeltaAction::MetadataAction,
-            KernelDeltaAction::Protocol => DeltaAction::ProtocolAction,
-            KernelDeltaAction::CommitInfo => DeltaAction::CommitInfoAction,
-            KernelDeltaAction::Cdc => DeltaAction::CdcAction,
-            KernelDeltaAction::DomainMetadata => DeltaAction::DomainMetadataAction,
-            KernelDeltaAction::SetTxn => DeltaAction::SetTxnAction,
-            KernelDeltaAction::CheckpointMetadata => DeltaAction::CheckpointMetadataAction,
-            KernelDeltaAction::Sidecar => DeltaAction::SidecarAction,
         }
     }
 }
@@ -971,9 +955,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_commit_range_builder_build_errors_on_empty_range() -> KernelResult<()> {
-        // Table has only v=0, but we request a range starting at v=5: nothing at all is
-        // available in [5, latest], so this is EmptyLog, not MissingVersion -- the latter is
-        // reserved for a range where something was found, just not starting at v=5.
+        // The only commit is v0, so the requested range starting at v5 is empty.
         let (engine, table_root) = setup_engine_with_commits(0).await;
 
         let builder = unsafe {
@@ -1035,7 +1017,7 @@ mod tests {
     #[case(DeltaAction::RemoveAction, KernelDeltaAction::Remove)]
     #[case(DeltaAction::MetadataAction, KernelDeltaAction::Metadata)]
     #[case(DeltaAction::ProtocolAction, KernelDeltaAction::Protocol)]
-    #[case(DeltaAction::CommitInfoAction, KernelDeltaAction::CommitInfo)]
+    #[case(DeltaAction::CommitInfoAction, KernelDeltaAction::CommitInfo { read_schema: None })]
     #[case(DeltaAction::CdcAction, KernelDeltaAction::Cdc)]
     #[case(DeltaAction::DomainMetadataAction, KernelDeltaAction::DomainMetadata)]
     #[case(DeltaAction::SetTxnAction, KernelDeltaAction::SetTxn)]
@@ -1044,12 +1026,11 @@ mod tests {
         KernelDeltaAction::CheckpointMetadata
     )]
     #[case(DeltaAction::SidecarAction, KernelDeltaAction::Sidecar)]
-    fn test_delta_action_conversion_round_trips(
+    fn test_delta_action_converts_to_kernel_action(
         #[case] ffi_action: DeltaAction,
         #[case] kernel_action: KernelDeltaAction,
     ) {
         assert_eq!(KernelDeltaAction::from(ffi_action), kernel_action);
-        assert_eq!(DeltaAction::from(kernel_action), ffi_action);
     }
 
     #[rstest]
@@ -1470,15 +1451,15 @@ mod tests {
         None,
         true,
         &[0, 1],
-        Some("Table version 2 is missing or unavailable for this log operation.")
+        Some("Expected commit version 2, but the next available commit is 3.")
     )]
     #[case::fail_on_data_loss_ends_without_proven_gap(vec![0, 1], Some(2), true, &[0, 1], None)]
     #[case::fail_on_data_loss_reports_proven_missing_end_version(
-        vec![0, 1, 3],
+        vec![0, 1, 5],
         Some(2),
         true,
         &[0, 1],
-        Some("Table version 2 is missing or unavailable for this log operation.")
+        Some("Expected commit version 2, but the next available commit is 5.")
     )]
     #[tokio::test]
     async fn test_commit_range_commit_files_relaxed_range_with_gap(
@@ -1537,7 +1518,7 @@ mod tests {
         match expected_error {
             Some(message) => assert_extern_result_error_with_message(
                 last,
-                FFIKernelError::MissingVersionError,
+                FFIKernelError::CommitVersionGap,
                 Some(message),
             ),
             None => assert!(!ok_or_panic(last)),

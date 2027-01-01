@@ -247,3 +247,23 @@ fn reader_preserves_metadata_metrics_and_errors(#[values(false, true)] cancelled
     }
     assert_eq!(metadata_events, 2);
 }
+
+#[test]
+fn on_demand_checkpoint_hint_honors_cancellation() {
+    let (engine, snapshot, _dir) =
+        crate::unit_test_utils::load_test_table("v2-parquet-sidecars-struct-stats-only").unwrap();
+    let reader = snapshot.reader().with_cancellation_token(Arc::new(
+        TestCancellationToken::cancelled(),
+    ) as CancellationTokenRef);
+    assert!(matches!(
+        reader.get_last_checkpoint_hint(engine.as_ref()),
+        Err(KernelError::Cancelled)
+    ));
+    assert!(
+        snapshot
+            .reader()
+            .get_last_checkpoint_hint(engine.as_ref())
+            .unwrap()
+            .is_some()
+    );
+}

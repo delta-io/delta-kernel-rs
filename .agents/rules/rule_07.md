@@ -34,6 +34,12 @@ the checkpoint's live files.
 **Correct:** Interpret the checkpoint content as V2 and read its referenced sidecars. The classic
 filename does not require Add/Remove actions to be inline.
 
+**Example input (illustrative):** A writer has no checksum for `_last_checkpoint`.
+
+**Incorrect:** Emit `"checksum": null`. Spark attempts MD5 validation and rejects the hint.
+
+**Correct:** Omit the optional `checksum` field when no checksum is present.
+
 **Basis:** Delta protocol,
 [Delta Log Entries](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#delta-log-entries),
 [Checkpoint Specs](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#checkpoint-specs),

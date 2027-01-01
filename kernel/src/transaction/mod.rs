@@ -21,7 +21,7 @@ use crate::metrics::{CommitFailureReason, MetricId};
 use crate::path::{LogRoot, ParsedLogPath};
 #[cfg(feature = "declarative-plans")]
 use crate::scan::log_replay::DELETION_VECTOR_NAME;
-use crate::scan::log_replay::STATS_NAME;
+use crate::scan::log_replay::{BASE_ROW_ID_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME, STATS_NAME};
 pub use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, TAGS_NAME};
 use crate::schema::collation_utils::valid_versioned_collation_identifier;
 use crate::schema::void_utils::validate_schema_for_write;
@@ -70,7 +70,9 @@ mod exec_mode;
 mod imperative;
 mod operation;
 #[cfg(test)]
-mod test_utils;
+mod test_fixtures;
+#[cfg(any(test, all(feature = "test-utils", feature = "default-engine-base")))]
+pub mod test_utils;
 pub(crate) use operation::CommitOperation;
 pub use operation::UpdateTableOperation;
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -105,6 +107,9 @@ pub(crate) use manifest_commit_state::ManifestCommitState;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use root_manifest_file::RootManifestFile;
 pub use write_state::{BoundWriteContextBuilder, RowTrackingMetadataColumns, WriteState};
+
+const APPEND_ONLY_ERROR_PREFIX: &str =
+    "Append-only tables cannot remove files or update deletion vectors when data_change is true";
 
 /// Type alias for an iterator of [`EngineData`] results.
 pub(crate) type EngineDataResultIterator = Box<dyn KernelResultIterator<Box<dyn EngineData>>>;
@@ -165,11 +170,13 @@ static ADD_FILE_CLUSTERING_PROVIDER_FIELD: LazyLock<StructField> =
 
 /// Returns the optional staged add-file column names.
 #[cfg(feature = "declarative-plans")]
-pub(crate) fn optional_add_files_field_names() -> [&'static str; 3] {
+pub(crate) fn optional_add_files_field_names() -> [&'static str; 5] {
     [
         ADD_FILE_TAGS_FIELD.name(),
         ADD_FILE_CLUSTERING_PROVIDER_FIELD.name(),
         DELETION_VECTOR_NAME,
+        BASE_ROW_ID_NAME,
+        DEFAULT_ROW_COMMIT_VERSION_NAME,
     ]
 }
 
@@ -201,6 +208,34 @@ fn add_files_schema_with(tags: bool, clustering_provider: bool) -> &'static Sche
         (false, true) => &CLUSTERING_PROVIDER_ADD_FILES_SCHEMA,
         (true, true) => &TAGS_AND_CLUSTERING_PROVIDER_ADD_FILES_SCHEMA,
     }
+}
+
+/// Requires non-null, non-negative `baseRowId` and `defaultRowCommitVersion`.
+/// Callers must verify that row tracking is enabled before invoking this function.
+fn validate_row_tracking_metadata(
+    path: &str,
+    base_row_id: Option<i64>,
+    default_row_commit_version: Option<i64>,
+) -> KernelResult<()> {
+    for (field, value) in [
+        (BASE_ROW_ID_NAME, base_row_id),
+        (DEFAULT_ROW_COMMIT_VERSION_NAME, default_row_commit_version),
+    ] {
+        let value = value.ok_or_else(|| {
+            KernelError::missing_data(format!(
+                "File '{path}' is missing required row-tracking field '{field}' \
+                 when row tracking is enabled"
+            ))
+        })?;
+        require!(
+            value >= 0,
+            KernelError::invalid_transaction_state(format!(
+                "File '{path}' has negative row-tracking field '{field}': {value}; \
+                 {field} must be non-negative"
+            ))
+        );
+    }
+    Ok(())
 }
 
 /// Extend a schema with row tracking columns and return a new SchemaRef.
@@ -532,7 +567,9 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// nullable [`tags`](TAGS_NAME) (`map<string, string>`, with nullable values) and/or
     /// [`clusteringProvider`](CLUSTERING_PROVIDER_NAME) (`string`) columns, in that order.
     /// Each value is copied into the file's Add action. An absent column or null value leaves
-    /// the field unset; batches may differ in which optional columns they include.
+    /// the field unset. Imperative batches may differ in which optional columns they include.
+    /// Declarative relations in one transaction must include the same optional columns. Use null
+    /// for files where an optional value is absent.
     ///
     /// `clusteringProvider` names the clustering implementation that clustered the file. Only an
     /// operation that clusters files, such as an OPTIMIZE that reclusters the table, should set
@@ -643,7 +680,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         self.effective_table_config
             .stats_schema_builder()
             .with_required_physical_columns(self.physical_clustering_columns.as_deref())
-            .with_collation_stats(Some(&collations))
+            .with_collation_stats(&collations)
             .build()
     }
 
@@ -1270,18 +1307,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         self.effective_table_config = table_config;
     }
 
-    /// Performs all pre-commit validations based on configured transaction settings.
-    /// This method does not introspect into staged file-actions (see validate_file_actions
-    /// instead).
+    /// Validates transaction settings and staged inputs before inspecting file actions.
     fn validate_commit(&self) -> Result<()> {
-        // Kernel cannot distinguish Remove actions and DV updates that only delete rows from those
-        // that accompany copied or updated rows, so both require the preservation acknowledgment.
-        if self.staged_data_changes.has_removes() || self.staged_data_changes.has_dv_updates() {
-            self.effective_table_config
-                .validate_feature_support_for_remove()?;
-            self.ensure_row_tracking_preservation_acknowledged()?;
-        }
-
         #[cfg(feature = "check-constraints-in-dev")]
         self.ensure_check_constraints_acknowledged()?;
         self.ensure_generated_columns_acknowledged()?;
@@ -1314,15 +1341,28 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             validate_schema_for_write(&self.effective_table_config.logical_schema())?;
         }
 
+        self.validate_domain_metadata_operations()?;
+        Ok(())
+    }
+
+    /// Checks write restrictions for staged Removes and for DV updates that matched a file.
+    fn validate_removal_dependent_guards(&self, has_matched_dv_updates: bool) -> Result<()> {
+        if !self.staged_data_changes.has_removes() && !has_matched_dv_updates {
+            return Ok(());
+        }
+        // TODO(#4657): Reject data_change=false if a matched DV hides additional rows and the
+        // transaction has no ordinary Add rows to preserve them.
+        self.effective_table_config
+            .validate_feature_support_for_remove()?;
+        // Kernel cannot distinguish pure deletions from removals that accompany copied or updated
+        // rows, so both require the preservation acknowledgment.
+        self.ensure_row_tracking_preservation_acknowledged()?;
+
         // If a data-changing transaction has add files together with remove files or DV updates,
         // block it when CDF is enabled. Kernel cannot discern DML operations. DML operations that
         // update rows require a `cdc` file, but Kernel does not currently support writing CDC
         // files.
-        if !self.is_create_table()
-            && self.staged_data_changes.has_adds()
-            && (self.staged_data_changes.has_removes() || self.staged_data_changes.has_dv_updates())
-            && self.data_change
-        {
+        if !self.is_create_table() && self.staged_data_changes.has_adds() && self.data_change {
             let cdf_enabled = self
                 .effective_table_config
                 .is_feature_enabled(&TableFeature::ChangeDataFeed);
@@ -1336,7 +1376,6 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             );
         }
 
-        self.validate_domain_metadata_operations()?;
         Ok(())
     }
 
@@ -1766,7 +1805,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
 
-    use ::test_utils::get_column;
+    use ::test_utils::{get_column, test_all_txn_modes};
     use rstest::rstest;
     use rstest_reuse::apply;
     use url::Url;
@@ -1800,11 +1839,10 @@ mod tests {
     use crate::table_properties::{ENABLE_CHANGE_DATA_FEED, ENABLE_ROW_TRACKING};
     use crate::transaction::create_table::create_table;
     use crate::transaction::data_layout::DataLayout;
-    use crate::transaction::exec_mode::StagedDataChanges;
-    use crate::transaction::test_utils::{
-        FailingCommitter, TransactionTestHelper, add_dummy_file as stage_dummy_file,
-        dummy_add_file, test_all_txn_modes,
+    use crate::transaction::test_fixtures::{
+        FailingCommitter, add_dummy_file as stage_dummy_file, commit_and_reload, dummy_add_file,
     };
+    use crate::transaction::test_utils::TransactionTestHelper;
     use crate::unit_test_utils::{
         CapturingReporter, MockProtocolBuilder, MockTableConfigurationBuilder,
         assert_result_error_with_message, copy_test_table, create_valid_add_file_batch,
@@ -1818,6 +1856,39 @@ mod tests {
     use crate::{
         Error, EvaluationHandler, Expression, KernelError, KernelResultIterator, Result, Snapshot,
     };
+
+    #[rstest]
+    #[case::present(Some(10), Some(2), None)]
+    #[case::zero(Some(0), Some(0), None)]
+    #[case::missing_base_row_id(None, Some(2), Some("baseRowId"))]
+    #[case::missing_default_row_commit_version(Some(10), None, Some("defaultRowCommitVersion"))]
+    #[case::missing_both(None, None, Some("baseRowId"))]
+    #[case::negative_base_row_id(Some(-1), Some(2), Some("baseRowId must be non-negative"))]
+    #[case::negative_default_row_commit_version(
+        Some(10),
+        Some(-1),
+        Some("defaultRowCommitVersion must be non-negative"),
+    )]
+    fn row_tracking_metadata_requires_both_non_negative_fields(
+        #[case] base_row_id: Option<i64>,
+        #[case] default_row_commit_version: Option<i64>,
+        #[case] expected_error: Option<&str>,
+    ) {
+        let result =
+            validate_row_tracking_metadata("file.parquet", base_row_id, default_row_commit_version);
+        if let Some(expected_error) = expected_error {
+            let error = result.unwrap_err();
+            let missing = base_row_id.is_none() || default_row_commit_version.is_none();
+            let message = match error.without_backtrace() {
+                KernelError::MissingData(message) if missing => message,
+                KernelError::InvalidTransactionState(message) if !missing => message,
+                _ => panic!("Unexpected row-tracking error: {error}"),
+            };
+            assert!(message.contains(expected_error), "{message}");
+        } else {
+            result.unwrap();
+        }
+    }
 
     #[rstest]
     fn transaction_constructor_initializes_all_defaults(
@@ -2344,7 +2415,7 @@ mod tests {
             let collations = BTreeMap::from([("ICU.en_US.72".to_owned(), txn.stats_columns())]);
             txn.effective_table_config
                 .stats_schema_builder()
-                .with_collation_stats(Some(&collations))
+                .with_collation_stats(&collations)
                 .build()?
         } else {
             txn.stats_schema_with_collations(&["ICU.en_US.72".into()])?
@@ -2462,8 +2533,7 @@ mod tests {
             })?;
 
         // WHEN: Each schema change commits and its table version is reloaded.
-        let snapshot =
-            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
+        let snapshot = commit_and_reload(&helper, txn, engine.as_ref(), &state)?;
         assert!(snapshot.schema().contains("first_column"));
 
         let txn = helper.build_txn(
@@ -2472,8 +2542,7 @@ mod tests {
                 .add_column(StructField::nullable("second_column", DataType::STRING)),
             engine.as_ref(),
         )?;
-        let snapshot =
-            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
+        let snapshot = commit_and_reload(&helper, txn, engine.as_ref(), &state)?;
 
         // THEN: Both added columns persist in the order they were introduced.
         let schema = snapshot.schema();
@@ -2507,8 +2576,7 @@ mod tests {
             engine.as_ref(),
         )?;
         // WHEN: The table is created and the ID is changed to nullable.
-        let snapshot =
-            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
+        let snapshot = commit_and_reload(&helper, txn, engine.as_ref(), &state)?;
 
         let txn = helper.build_txn(
             snapshot
@@ -2516,8 +2584,7 @@ mod tests {
                 .set_nullable(column_name!("id")),
             engine.as_ref(),
         )?;
-        let snapshot =
-            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
+        let snapshot = commit_and_reload(&helper, txn, engine.as_ref(), &state)?;
 
         // THEN: Both columns are nullable in the committed table state.
         assert!(snapshot.schema().field("id").unwrap().is_nullable());
@@ -2544,8 +2611,7 @@ mod tests {
                     )
             })?;
         // WHEN: The schema changes commit and the new table version is reloaded.
-        let snapshot =
-            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
+        let snapshot = commit_and_reload(&helper, txn, engine.as_ref(), &state)?;
 
         // THEN: The nested field retains its type and nullability.
         let schema = snapshot.schema();
@@ -2574,8 +2640,7 @@ mod tests {
         stage_dummy_file(&helper, &mut txn, &state)?;
 
         // WHEN: The schema and staged file commit together.
-        let snapshot =
-            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
+        let snapshot = commit_and_reload(&helper, txn, engine.as_ref(), &state)?;
 
         // THEN: The committed schema contains the added field.
         assert!(snapshot.schema().contains("fresh_column"));
@@ -3210,7 +3275,7 @@ mod tests {
         // Since we staged a DV update (with no files matched), the transaction bypasses
         // row-tracking + CDF checks and does not require explicit row tracking acknowledgement.
         assert!(txn.has_data_file_actions());
-        assert!(!txn.staged_data_changes.has_dv_updates());
+        assert_eq!(txn.staged_data_changes.num_dv_updates, 0);
         txn.effective_table_config = MockTableConfigurationBuilder::new()
             .with_protocol(
                 MockProtocolBuilder::new()
@@ -3221,6 +3286,7 @@ mod tests {
             .build();
         add_dummy_file(&mut txn);
         txn.validate_commit()?;
+        txn.validate_removal_dependent_guards(txn.staged_data_changes.num_dv_updates > 0)?;
 
         // Blind append validations only consider staged DV updates (not whether any selection
         // vector actually matched), so a blind append is still disallowed.

@@ -14,13 +14,17 @@ use delta_kernel::transaction::UpdateTableOperation;
 use itertools::Itertools;
 use rstest::rstest;
 use serde_json::{Deserializer, json};
-use test_utils::{load_and_begin_transaction_with, set_json_value, setup_test_tables};
+use test_utils::rstest_reuse::apply;
+use test_utils::{
+    TransactionTestHelper, load_and_begin_transaction_with, set_json_value, setup_test_tables,
+    test_all_txn_modes,
+};
 
 use crate::common::write_utils::{
     ZERO_UUID, get_simple_int_schema, validate_timestamp, validate_txn_id,
 };
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::write(UpdateTableOperation::Write, "WRITE")]
 #[case::custom(
     UpdateTableOperation::Custom("CONNECTOR WRITE".to_string()),
@@ -28,6 +32,7 @@ use crate::common::write_utils::{
 )]
 #[tokio::test]
 async fn test_commit_info_defaults_to_empty_parameters_and_omitted_metrics(
+    helper: impl TransactionTestHelper,
     #[case] operation: UpdateTableOperation,
     #[case] expected_operation: &str,
     #[values("default engine", "")] engine_info: &str,
@@ -41,14 +46,17 @@ async fn test_commit_info_defaults_to_empty_parameters_and_omitted_metrics(
     for (table_url, engine, store, table_name) in
         setup_test_tables(schema, &[], None, "test_table").await?
     {
+        let state = helper.new_state(Some(store.clone()));
         // create a transaction
-        let txn = Snapshot::builder_for(table_url.clone())
-            .build(&engine)?
-            .update_table(operation.clone(), engine_info, true)
-            .build(&engine)?;
+        let txn = helper.build_txn(
+            Snapshot::builder_for(table_url.clone())
+                .build(&engine)?
+                .update_table(operation.clone(), engine_info, true),
+            &engine,
+        )?;
 
         // commit!
-        let _ = txn.commit(&engine, &FileSystemCommitter)?;
+        let _ = helper.commit(txn, &engine, &FileSystemCommitter, &state)?;
 
         let commit1 = store
             .get(&Path::from(format!(
@@ -89,23 +97,28 @@ async fn test_commit_info_defaults_to_empty_parameters_and_omitted_metrics(
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn transaction_builder_writes_operation_parameters_and_metrics()
--> Result<(), Box<dyn std::error::Error>> {
+async fn transaction_builder_writes_operation_parameters_and_metrics(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
     let schema = get_simple_int_schema();
 
     for (table_url, engine, store, table_name) in
         setup_test_tables(schema, &[], None, "test_table").await?
     {
+        let state = helper.new_state(Some(store.clone()));
         let snapshot = Snapshot::builder_for(table_url).build(&engine)?;
-        let transaction = snapshot
-            .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .with_operation_parameters([("mode", Some("Append"))])
-            .with_operation_metrics([("numFiles", Some("3"))])
-            .build(&engine)?;
+        let transaction = helper.build_txn(
+            snapshot
+                .update_table(UpdateTableOperation::Write, "test-engine", true)
+                .with_operation_parameters([("mode", Some("Append"))])
+                .with_operation_metrics([("numFiles", Some("3"))]),
+            &engine,
+        )?;
 
-        transaction
-            .commit(&engine, &FileSystemCommitter)?
+        helper
+            .commit(transaction, &engine, &FileSystemCommitter, &state)?
             .unwrap_committed();
 
         let commit = store
@@ -127,8 +140,11 @@ async fn transaction_builder_writes_operation_parameters_and_metrics()
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_commit_info_action() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_commit_info_action(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
     // setup tracing
     let _ = tracing_subscriber::fmt::try_init();
     // create a simple table: one int column named 'number'
@@ -137,12 +153,15 @@ async fn test_commit_info_action() -> Result<(), Box<dyn std::error::Error>> {
     for (table_url, engine, store, table_name) in
         setup_test_tables(schema.clone(), &[], None, "test_table").await?
     {
-        let txn = Snapshot::builder_for(table_url.clone())
-            .build(&engine)?
-            .update_table(UpdateTableOperation::Write, "default engine", true)
-            .build(&engine)?;
+        let state = helper.new_state(Some(store.clone()));
+        let txn = helper.build_txn(
+            Snapshot::builder_for(table_url.clone())
+                .build(&engine)?
+                .update_table(UpdateTableOperation::Write, "default engine", true),
+            &engine,
+        )?;
 
-        let _ = txn.commit(&engine, &FileSystemCommitter)?;
+        let _ = helper.commit(txn, &engine, &FileSystemCommitter, &state)?;
 
         let commit = store
             .get(&Path::from(format!(
@@ -177,15 +196,20 @@ async fn test_commit_info_action() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_commit_info_with_operation_maps() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_commit_info_with_operation_maps(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
     let schema = get_simple_int_schema();
 
     for (table_url, engine, store, table_name) in
         setup_test_tables(schema, &[], None, "test_table").await?
     {
+        let state = helper.new_state(Some(store.clone()));
         let txn = load_and_begin_transaction_with(
+            &helper,
             table_url.clone(),
             &engine,
             UpdateTableOperation::Write,
@@ -207,7 +231,7 @@ async fn test_commit_info_with_operation_maps() -> Result<(), Box<dyn std::error
             },
         )?;
 
-        let _ = txn.commit(&engine, &FileSystemCommitter)?;
+        let _ = helper.commit(txn, &engine, &FileSystemCommitter, &state)?;
 
         let commit = store
             .get(&Path::from(format!(
@@ -235,11 +259,12 @@ enum EmptyOperationMap {
     Metrics,
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::parameters(EmptyOperationMap::Parameters, "operationParameters")]
 #[case::metrics(EmptyOperationMap::Metrics, "operationMetrics")]
 #[tokio::test]
 async fn test_commit_info_with_empty_operation_map(
+    helper: impl TransactionTestHelper,
     #[case] operation_map: EmptyOperationMap,
     #[case] field_name: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -249,7 +274,9 @@ async fn test_commit_info_with_empty_operation_map(
     for (table_url, engine, store, table_name) in
         setup_test_tables(schema, &[], None, "test_table").await?
     {
+        let state = helper.new_state(Some(store.clone()));
         let txn = load_and_begin_transaction_with(
+            &helper,
             table_url.clone(),
             &engine,
             UpdateTableOperation::Write,
@@ -265,7 +292,7 @@ async fn test_commit_info_with_empty_operation_map(
             },
         )?;
 
-        let _ = txn.commit(&engine, &FileSystemCommitter)?;
+        let _ = helper.commit(txn, &engine, &FileSystemCommitter, &state)?;
 
         let commit = store
             .get(&Path::from(format!(
@@ -288,12 +315,14 @@ enum OperationMapSetters {
 
 /// Verifies that Kernel ignores reserved fields from `with_commit_info`, preserves custom fields,
 /// and applies typed operation maps independently of setter order.
-#[rstest]
+// Declarative commits do not accept connector-supplied commit info.
+#[apply(test_utils::skip_declarative)]
 #[case::unset(OperationMapSetters::Unset)]
 #[case::before_commit_info(OperationMapSetters::BeforeCommitInfo)]
 #[case::after_commit_info(OperationMapSetters::AfterCommitInfo)]
 #[tokio::test]
 async fn test_commit_info_merges_custom_fields_and_ignores_reserved_fields(
+    helper: impl TransactionTestHelper,
     #[case] setters: OperationMapSetters,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
@@ -357,7 +386,9 @@ async fn test_commit_info_merges_custom_fields_and_ignores_reserved_fields(
             nullable "operationMetrics": { STRING => nullable STRING },
         };
 
+        let state = helper.new_state(Some(store.clone()));
         let txn = load_and_begin_transaction_with(
+            &helper,
             table_url.clone(),
             &engine,
             UpdateTableOperation::Write,
@@ -378,7 +409,7 @@ async fn test_commit_info_merges_custom_fields_and_ignores_reserved_fields(
             },
         )?;
 
-        let _ = txn.commit(&engine, &FileSystemCommitter)?;
+        let _ = helper.commit(txn, &engine, &FileSystemCommitter, &state)?;
 
         let commit = store
             .get(&Path::from(format!(

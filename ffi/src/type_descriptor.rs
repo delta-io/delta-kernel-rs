@@ -3,14 +3,19 @@
 use delta_kernel::KernelResult;
 use delta_kernel::schema::{DataType, PrimitiveType};
 
+use crate::FfiIntervalYearToMonthType;
+
 /// C-compatible descriptor for data types passed across FFI boundaries without a full schema.
 ///
-/// It is used by typed-null and clustering-column APIs. `Decimal` carries precision and scale.
+/// It is used by typed-null and clustering-column APIs. `Decimal` carries precision and scale;
+/// `IntervalYearMonth` carries its exact qualifier, while `IntervalDayTime` carries only the
+/// family and does not preserve its qualifier.
 /// `NonPrimitive` marks types that need a schema visitor or opaque expression for their full
 /// structure. In C, this is a tagged union and only the payload selected by the tag is active.
 ///
 /// Variant order, tag values, and payload layout are part of the C ABI. Changing them is a breaking
-/// change.
+/// change. C callers must use a valid tag and initialize its active payload. The qualifier inside
+/// `IntervalYearMonth` must be a valid [`FfiIntervalYearToMonthType`] value.
 ///
 /// cbindgen:prefix-with-name=true
 #[repr(C)]
@@ -42,9 +47,12 @@ pub enum FfiTypeDescriptor {
     TimestampNtz,
     /// Decimal type with its precision and scale.
     Decimal { precision: u8, scale: u8 },
-    /// Year-month interval type.
-    IntervalYearMonth,
-    /// Day-time interval type.
+    /// Year-month interval type with its exact qualifier.
+    IntervalYearMonth {
+        /// Qualifier such as `INTERVAL YEAR` or `INTERVAL YEAR TO MONTH`.
+        qualifier: FfiIntervalYearToMonthType,
+    },
+    /// Day-time interval family, without its qualifier.
     IntervalDayTime,
     /// A type this descriptor cannot reconstruct, such as a struct, array, map, variant, void,
     /// geometry, or geography.
@@ -68,7 +76,9 @@ impl FfiTypeDescriptor {
                 PrimitiveType::Date => Self::Date,
                 PrimitiveType::Timestamp => Self::Timestamp,
                 PrimitiveType::TimestampNtz => Self::TimestampNtz,
-                PrimitiveType::IntervalYearMonth(_) => Self::IntervalYearMonth,
+                PrimitiveType::IntervalYearMonth(qualifier) => Self::IntervalYearMonth {
+                    qualifier: (*qualifier).into(),
+                },
                 PrimitiveType::IntervalDayTime(_) => Self::IntervalDayTime,
                 PrimitiveType::Decimal(decimal) => Self::Decimal {
                     precision: decimal.precision(),
@@ -106,7 +116,9 @@ impl FfiTypeDescriptor {
             Self::Decimal { precision, scale } => {
                 DataType::Primitive(PrimitiveType::decimal(precision, scale)?)
             }
-            Self::IntervalYearMonth => DataType::INTERVAL_YEAR_MONTH,
+            Self::IntervalYearMonth { qualifier } => {
+                DataType::Primitive(PrimitiveType::IntervalYearMonth(qualifier.into()))
+            }
             Self::IntervalDayTime => DataType::INTERVAL_DAY_TIME,
             Self::NonPrimitive => {
                 return Err(delta_kernel::KernelError::generic(

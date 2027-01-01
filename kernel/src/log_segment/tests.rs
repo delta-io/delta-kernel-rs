@@ -30,7 +30,7 @@ use crate::last_checkpoint_hint::{AmtCheckpoint, CheckpointType};
 use crate::last_checkpoint_hint::{HintAction, LastCheckpointHint, LastCheckpointV2};
 use crate::log_replay::ActionsBatch;
 use crate::log_segment::{CheckpointReadOptions, LogSegment};
-use crate::log_segment_files::LogSegmentFiles;
+use crate::log_segment_files::{DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE, LogSegmentFiles};
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
@@ -82,6 +82,7 @@ impl LogSegment {
             log_tail,
             checkpoint_hint,
             time_travel_version,
+            DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
             &SnapshotLoadMetricContext::for_test(),
         )
     }
@@ -855,6 +856,7 @@ async fn build_snapshot_with_missing_checkpoint_part_from_hint(#[case] target: O
         vec![], // log_tail
         Some(checkpoint_metadata),
         target,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         &SnapshotLoadMetricContext::for_test(),
     );
     let segment = log_segment.unwrap();
@@ -895,14 +897,26 @@ async fn missing_checkpoint_recovery_rejects_incomplete_history(
             ..Default::default()
         }),
         Some(4),
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         &SnapshotLoadMetricContext::for_test(),
     );
     match (result.unwrap_err(), condition) {
         (Error::Delta(error), Some(condition)) => {
             assert_eq!(error.name(), condition);
-            assert!(
-                matches!(std::error::Error::source(&error).and_then(|e| e.downcast_ref::<KernelError>()), Some(KernelError::MissingVersion(v)) if *v == missing)
-            );
+            let source = std::error::Error::source(&error)
+                .and_then(|e| e.downcast_ref::<KernelError>())
+                .unwrap();
+            match source {
+                KernelError::CommitVersionGap { expected, observed } => {
+                    assert_eq!(condition, "DELTA_VERSIONS_NOT_CONTIGUOUS");
+                    assert_eq!((*expected, *observed), (missing, missing + 1));
+                }
+                KernelError::MissingVersion(v) => {
+                    assert_eq!(condition, "DELTA_TRUNCATED_TRANSACTION_LOG");
+                    assert_eq!(*v, missing);
+                }
+                _ => panic!("unexpected source {source:?}"),
+            }
         }
         (Error::Kernel(error), None) => {
             assert!(
@@ -942,6 +956,7 @@ async fn missing_checkpoint_recovery_pins_latest_to_catalog_tail(
             ..Default::default()
         }),
         None,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         &SnapshotLoadMetricContext::for_test(),
     )
     .unwrap();
@@ -1394,7 +1409,10 @@ async fn test_non_contiguous_log() {
         LogSegment::for_table_changes(storage.as_ref(), log_root.clone(), 0, None);
     assert!(matches!(
         log_segment_res,
-        Err(Error::Kernel(KernelError::MissingVersion(1)))
+        Err(Error::Kernel(KernelError::CommitVersionGap {
+            expected: 1,
+            observed: 2
+        }))
     ));
 
     let log_segment_res =
@@ -3634,6 +3652,7 @@ async fn test_latest_commit_file_field_is_captured() {
         log_root.clone(),
         vec![],
         None,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         SnapshotLoadMetricContext::for_test(),
     )
     .unwrap();
@@ -3667,6 +3686,7 @@ async fn test_latest_commit_file_with_checkpoint_filtering() {
         log_root.clone(),
         vec![],
         None,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         SnapshotLoadMetricContext::for_test(),
     )
     .unwrap();
@@ -3694,6 +3714,7 @@ async fn test_latest_commit_file_with_no_commits() {
         log_root.clone(),
         vec![],
         None,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         SnapshotLoadMetricContext::for_test(),
     )
     .unwrap();
@@ -3724,6 +3745,7 @@ async fn test_latest_commit_file_with_checkpoint_at_same_version() {
         log_root.clone(),
         vec![],
         None,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         SnapshotLoadMetricContext::for_test(),
     )
     .unwrap();
@@ -3756,6 +3778,7 @@ async fn test_latest_commit_file_edge_case_commit_before_checkpoint() {
         log_root.clone(),
         vec![],
         None,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         SnapshotLoadMetricContext::for_test(),
     )
     .unwrap();
@@ -3808,7 +3831,13 @@ fn test_log_segment_contiguous_commit_files() {
         None,
         None,
     );
-    assert!(matches!(log_segment, Err(KernelError::MissingVersion(2))));
+    assert!(matches!(
+        log_segment,
+        Err(KernelError::CommitVersionGap {
+            expected: 2,
+            observed: 4
+        })
+    ));
 }
 
 #[test]
@@ -5496,6 +5525,7 @@ async fn test_try_new_with_checkpoint(
         "checkpoint.3a0d65cd-4056-49b8-937b-95f9e3ee90e5.parquet"
     )]
     ckpt_suffix: &str,
+    #[values(None, Some(1), Some(2), Some(3))] hint_version: Option<u64>,
     #[case] crc_version: Option<u64>,
     #[case] expected_crc_version: Option<u64>,
 ) {
@@ -5508,6 +5538,10 @@ async fn test_try_new_with_checkpoint(
         ..Default::default()
     })
     .await;
+    log_segment.last_checkpoint_metadata = hint_version.map(|version| LastCheckpointHint {
+        version,
+        ..Default::default()
+    });
     if let Some(v) = crc_version {
         // Bypass try_new_with_crc_file's end_version check so we can plant a stale CRC.
         log_segment.listed.latest_crc_file =
@@ -5528,7 +5562,10 @@ async fn test_try_new_with_checkpoint(
     );
     assert!(result.listed.ascending_commit_files.is_empty());
     assert!(result.listed.ascending_compaction_files.is_empty());
-    assert!(result.last_checkpoint_metadata.is_none());
+    assert_eq!(
+        result.last_checkpoint_version(),
+        hint_version.filter(|v| *v > CHECKPOINT_VERSION)
+    );
     assert_eq!(
         result.listed.latest_crc_file.as_ref().map(|c| c.version),
         expected_crc_version
@@ -6659,6 +6696,7 @@ async fn amt_last_checkpoint_hint_bounds_listing(
         vec![], // log_tail
         Some(hint),
         end_version,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         &SnapshotLoadMetricContext::for_test(),
     );
     match expected {
@@ -6866,7 +6904,8 @@ async fn snapshot_commit_gap_reports_full_replay_sequence(
     );
     assert!(matches!(
         std::error::Error::source(&error).and_then(|source| source.downcast_ref::<KernelError>()),
-        Some(KernelError::MissingVersion(version)) if *version == missing,
+        Some(KernelError::CommitVersionGap { expected, observed })
+            if *expected == missing && *observed == missing + 1,
     ));
 }
 

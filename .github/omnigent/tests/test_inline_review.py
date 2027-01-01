@@ -249,6 +249,37 @@ class InlineReviewTest(unittest.TestCase):
         for redundant in ("### Blocker 1", "AI_REVIEW_START_", "AI_REVIEW_INLINE_", '"findings":'):
             self.assertNotIn(redundant, contract)
 
+    def test_test_coverage_reviewer_includes_boundary_contract_pinning(self) -> None:
+        reviewer_dir = Path(__file__).parents[1] / "reviewer"
+        instructions = " ".join(
+            _configured_prompt(reviewer_dir / "agents/test-coverage-reviewer/config.yaml").split()
+        )
+        for requirement in (
+            "Boundary-contract pinning**: apply `rule_18`.",
+            "### rule_18: missing test coverage for wire and contract boundaries",
+            "invoke the actual C entry point",
+            "assert distinct field values or callbacks",
+            "omits the `checksum` key",
+            "Equivalent wire encodings when the contract permits them",
+            "changes affecting data files, stats, or reads",
+            "empty metadata transaction",
+            "intentionally metadata-only protocol or `create_table` tests",
+            "cannot match unrelated sibling errors",
+        ):
+            with self.subTest(requirement=requirement):
+                self.assertIn(requirement, instructions)
+
+    def test_maintainer_prompt_includes_naming_consistency_checks(self) -> None:
+        reviewer_dir = Path(__file__).parents[1] / "reviewer"
+        for agent in ("maintainer-claude-reviewer", "maintainer-codex-reviewer"):
+            with self.subTest(agent=agent):
+                instructions = " ".join(
+                    _configured_prompt(reviewer_dir / f"agents/{agent}/config.yaml").split()
+                )
+                self.assertEqual(
+                    instructions.count("### rule_16: misleading names and partial renames"), 1
+                )
+
     def test_error_reviewer_is_registered_with_capacity_for_the_primary_roster(self) -> None:
         reviewer_dir = Path(__file__).parents[1] / "reviewer"
         config = yaml.safe_load((reviewer_dir / "config.yaml").read_text())
@@ -296,6 +327,22 @@ class InlineReviewTest(unittest.TestCase):
 
         self.assertNotIn("Usage of a catchall error is a blocking change", instructions)
 
+    def test_architecture_reviewer_checks_helper_reuse_and_sibling_signatures(self) -> None:
+        reviewer_dir = Path(__file__).parents[1] / "reviewer"
+        instructions = " ".join(
+            _configured_prompt(reviewer_dir / "agents/architecture-reviewer/config.yaml").split()
+        )
+        for requirement in (
+            "### rule_17: duplicate representations and unsafe helper reuse",
+            "searching sibling utility modules",
+            "preserves required semantics",
+            "follows the `ffi/AGENTS.md` rules for the function's consume or borrow contract",
+            "without treating legacy siblings that break those rules as precedent",
+            "parameter ordering matches sibling methods",
+        ):
+            with self.subTest(requirement=requirement):
+                self.assertIn(requirement, instructions)
+
     def test_error_reviewer_prefers_catalog_errors_even_without_rust_support(self) -> None:
         reviewer_dir = Path(__file__).parents[1] / "reviewer"
         instructions = _configured_prompt(
@@ -325,6 +372,36 @@ class InlineReviewTest(unittest.TestCase):
         )
         self.assertNotIn("allowed and encouraged", instructions)
 
+    def test_error_reviewer_checks_ffi_mapping_determinism_and_workspace_crates(self) -> None:
+        reviewer_dir = Path(__file__).parents[1] / "reviewer"
+        instructions = " ".join(
+            _configured_prompt(reviewer_dir / "agents/error-validity-reviewer/config.yaml").split()
+        )
+        for requirement in (
+            "workspace crates outside `kernel/`",
+            (
+                "adds a `KernelError` variant, or changes which variant a "
+                "constructor or conversion produces"
+            ),
+            "`From<&KernelError> for FFIKernelError`",
+            "ffi/src/error.rs",
+            "`_ => FFIKernelError::UnknownError`",
+            "iterates over an unordered collection",
+            "mixes multiple error classes or conditions",
+            "unless error selection is deterministic",
+            "one input, two iteration orders, and a caller-visible consequence",
+            "contract allows reporting any invalid item and caller recovery is identical",
+            "silently ignore or swallow extra conflicting entries",
+            "when more than one matching record is invalid",
+            "Do not flag when the protocol or API contract specifies first-wins or latest-wins semantics",
+            (
+                "a finding must show that the ignored entry is invalid or ambiguous "
+                "under the contract and that a caller would be affected"
+            ),
+        ):
+            with self.subTest(requirement=requirement):
+                self.assertIn(requirement, instructions)
+
     def test_error_reviewer_omits_legacy_audit_format(self) -> None:
         repository = Path(__file__).parents[3]
         instructions = (
@@ -342,6 +419,36 @@ class InlineReviewTest(unittest.TestCase):
             with self.subTest(instruction=legacy_instruction):
                 self.assertNotIn(legacy_instruction, instructions)
 
+    def test_docs_reviewer_checks_missing_public_docs_and_prose_precision(self) -> None:
+        reviewer_dir = Path(__file__).parents[1] / "reviewer"
+        raw = _configured_prompt(reviewer_dir / "agents/docs-reviewer/config.yaml")
+        instructions = " ".join(raw.split())
+        for requirement in (
+            "newly introduced or changed public items (modules, types, traits, macros, functions, and methods per `AGENTS.md`)",
+            "omitted non-obvious runtime semantics",
+            "### rule_15: comment clarity and misleading inferences",
+            "What a reader could infer from the comment wording",
+            "contract-wording mismatches (internal/private helpers phrased as external caller obligations)",
+            "verbatim trait-method doc comments duplicated onto `impl` blocks",
+            "caveats repeated verbatim in multiple places",
+            "sibling public symbols with the same concept or prefix remain unmentioned",
+        ):
+            with self.subTest(requirement=requirement):
+                self.assertIn(requirement, instructions)
+        should_fix_section = " ".join(raw.split("### Should Fix", 1)[1].split("### Nit", 1)[0].split())
+        nit_section = " ".join(raw.split("### Nit", 1)[1].split("## Rules", 1)[0].split())
+        for phrase in (
+            "Missing doc comments on newly introduced or changed public items.",
+            "Missing non-obvious runtime semantics or edge-case contracts on public APIs",
+            "Copy-paste doc drift referencing symbols or concepts absent from the enclosing item",
+        ):
+            self.assertIn(phrase, should_fix_section)
+        for phrase in (
+            "Internal helper docs phrased as external caller obligations, or trait docs duplicated on `impl` blocks",
+            "Redundant documentation or repeated caveats that could be consolidated",
+        ):
+            self.assertIn(phrase, nit_section)
+
     def test_error_reviewer_centralizes_the_migration_caveat(self) -> None:
         reviewer_dir = Path(__file__).parents[1] / "reviewer"
         instructions = _configured_prompt(
@@ -352,6 +459,23 @@ class InlineReviewTest(unittest.TestCase):
         self.assertEqual(instructions.count("disproportionate"), 1)
         self.assertIn("adopting a Delta error or `Result<T>`", caveat)
         self.assertIn("otherwise unaffected public APIs and callers", caveat)
+
+    def test_protocol_reviewer_checks_rfcs_and_on_disk_json_rules(self) -> None:
+        reviewer_dir = Path(__file__).parents[1] / "reviewer"
+        instructions = " ".join(
+            _configured_prompt(reviewer_dir / "agents/delta-protocol-reviewer/config.yaml").split()
+        )
+        for requirement in (
+            "`protocol_rfcs/`",
+            "`protocol_rfcs/iceberg-v4-metadata.md`",
+            "`ADDED`/`EXISTING`/`MODIFIED` vs. `DELETED`/`REPLACED`",
+            "commit/checkpoint JSON, or CRC files",
+            "unknown-field handling against Spark's reader and `rule_07`",
+            'Emit `"checksum": null`. Spark attempts MD5 validation',
+            "Omit the optional `checksum` field when no checksum is present.",
+        ):
+            with self.subTest(requirement=requirement):
+                self.assertIn(requirement, instructions)
 
     def test_error_guidance_allows_disproportionate_migrations_without_proving_impossibility(
         self,

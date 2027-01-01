@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from subprocess import CompletedProcess
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import yaml
 
@@ -220,6 +220,14 @@ class FinalReviewTest(unittest.TestCase):
             self.run_main("approve")
         self.assertEqual(write.call_args.args[2]["commit_id"], HEAD)
         self.assertEqual(write.call_args.args[2]["event"], "APPROVE")
+        body = write.call_args.args[2]["body"]
+        self.assertIn("✅ AI approval granted", body)
+        self.assertIn("Reviewed commit `aaaaaaaa`", body)
+        self.assertEqual(body.count("<details>"), 2)
+        self.assertNotIn("<details open", body)
+        self.assertEqual(body.count("| ✅ |"), 5)
+        self.assertNotIn("Not run", body)
+        self.assertNotIn(gate.WITHHOLD_MARKER, body)
         self.assertIn("Rechecking PR #7 (aaaaaaaa)", self.printed)
         for name, snapshot in (
                 ("closed or moved", None), ("comment edited", changed_comment),
@@ -478,8 +486,8 @@ class FinalReviewTest(unittest.TestCase):
                 "body": body,
                 "url": f"https://github.com/o/r/pull/7#issuecomment-{number}"}
 
-    def check_review(self, *comments, trusted=("github-actions",)):
-        return gate.latest_ai_review_check(list(comments), HEAD, BASE, set(trusted))
+    def check_review(self, *comments, trusted=("github-actions",), compare=None):
+        return gate.latest_ai_review_check(list(comments), HEAD, BASE, set(trusted), compare)
 
     def test_completed_review_with_no_blockers_or_should_fixes_passes_even_with_nits(self):
         for counts in ((0, 0, 0), (0, 0, 2)):
@@ -558,10 +566,92 @@ class FinalReviewTest(unittest.TestCase):
             with self.subTest(counts=counts):
                 self.assertEqual(tuple(map(int, gate.HEADLINE.search(body).groups())), counts)
 
-    def test_review_check_withholds_when_the_base_moved_since_the_review(self):
-        reason, _ = self.check_review(self.ai_review(base="d" * 40))
-        self.assertIn("The reviewed base (`dddddddd`) differs from the PR base (`bbbbbbbb`)",
-                      reason)
+    @staticmethod
+    def comparisons(forks):
+        def compare(tip, head):
+            return {"base_commit": {"sha": tip}, "merge_base_commit": {"sha": forks[tip]}}
+        return Mock(side_effect=compare)
+
+    def test_base_advance_reuses_review_only_for_verified_same_merge_base(self):
+        # GIVEN: The reviewed and current tips may have different or unknown forks.
+        old, fork = "d" * 40, "e" * 40
+        for previous, current, reason in (
+            (fork, fork, None),
+            (fork, BASE, "merge base changed from `eeeeeeee` to `bbbbbbbb`. Run `/review`"),
+            (None, fork, "comparison was unavailable. Retry `/verdict`"),
+            (fork, None, "comparison was unavailable. Retry `/verdict`"),
+            (None, None, "comparison was unavailable. Retry `/verdict`"),
+        ):
+            with self.subTest(previous=previous, current=current):
+                lookup = self.comparisons({old: previous, BASE: current})
+                # WHEN: Verdict checks a review at the older tip.
+                result = self.check_review(self.ai_review(base=old), compare=lookup)
+                # THEN: Stop at the first unavailable fork and explain how to recover.
+                calls = [call(old, HEAD)]
+                if previous is not None:
+                    calls.append(call(BASE, HEAD))
+                self.assertEqual(lookup.call_args_list, calls)
+                if reason is None:
+                    self.assertIsNone(result)
+                else:
+                    self.assertIn(reason, result[0])
+
+    def test_metadata_review_checks_latest_code_review_across_base_advances(self):
+        # GIVEN: A metadata review and the latest code review predate a base advance.
+        old = "d" * 40
+        metadata = self.metadata_review(103, base=old)
+        for counts, allowed in [((0, 0, 1), True), ((1, 0, 0), False), ((0, 1, 0), False)]:
+            with self.subTest(counts=counts):
+                lookup = self.comparisons({old: "e" * 40, BASE: "e" * 40})
+                # WHEN: An older clean review also exists at the current tip.
+                result = self.check_review(
+                    self.ai_review(100), self.ai_review(102, base=old, counts=counts),
+                    metadata, compare=lookup,
+                )
+                # THEN: The latest code findings decide, with one lookup per tip.
+                self.assertEqual(result is None, allowed)
+                self.assertEqual(lookup.call_count, 2)
+                if not allowed:
+                    self.assertIn("cannot clear", result[0])
+
+    def test_metadata_review_cannot_skip_newer_code_review_at_different_fork(self):
+        # GIVEN: A newer blocking code review covers a different patch.
+        old = "d" * 40
+        blocker = self.ai_review(102, base=old, counts=(1, 0, 0))
+        metadata = self.metadata_review(103)
+        for older in ([], [self.ai_review(100)]):
+            with self.subTest(older_clean=bool(older)):
+                # WHEN: A clean metadata review follows the blocker.
+                lookup = self.comparisons({old: "f" * 40, BASE: "e" * 40})
+                result = self.check_review(*older, blocker, metadata, compare=lookup)
+                # THEN: Even a matching older review cannot establish approval.
+                self.assertIsNotNone(result)
+                self.assertIn("could not be matched", result[0])
+                self.assertIn("/review full", result[0])
+
+    def test_verify_with_advanced_base_checks_both_ranges_and_handles_api_failure(self):
+        # GIVEN: The reviewed and current bases share a fork with the PR.
+        old = "d" * 40
+        comparisons = {
+            f"repos/delta-io/delta-kernel-rs/compare/{tip}...{HEAD}":
+                {"base_commit": {"sha": tip}, "merge_base_commit": {"sha": "e" * 40}}
+            for tip in (old, BASE)
+        }
+        # WHEN: GitHub confirms both comparisons.
+        outputs, _, assess = self.verify_with(
+            comments=[self.ai_review(base=old)], comparisons=comparisons
+        )
+        # THEN: The verifier assesses the discussion before allowing approval.
+        self.assertIn("fingerprint", outputs)
+        assess.assert_called_once()
+
+        # WHEN: The GitHub client fails to read the comparison.
+        outputs, write, assess = self.verify_with(
+            comments=[self.ai_review(base=old)], comparisons={}
+        )
+        # THEN: Withhold approval before assessment.
+        self.assertIn("comparison was unavailable", self.posted(outputs, write))
+        assess.assert_not_called()
 
     STACK_BODY = ("## Stacked PRs\n"
                   "- [parent](https://github.com/delta-io/delta-kernel-rs/pull/6)\n"
@@ -591,17 +681,24 @@ class FinalReviewTest(unittest.TestCase):
             gate.verify("o/r", "7", HEAD, BASE)
 
     def verify_with(self, pr_update=None, comments=CURRENT, threads=(), assessed=None,
-                    parent=None):
+                    parent=None, comparisons=None):
         pr = {"state": "open", "draft": False, "head": {"sha": HEAD}, "base": {"sha": BASE},
               "title": "fix: title", "body": "body"} | (pr_update or {})
         pulls = {"repos/delta-io/delta-kernel-rs/pulls/7": pr,
                  "repos/delta-io/delta-kernel-rs/pulls/6": parent}
+        def read(path):
+            if comparisons is not None and "/compare/" in path:
+                if path not in comparisons:
+                    raise gate.PublicationError("Comparison unavailable")
+                return comparisons[path]
+            return pulls[path]
+
         comments = [self.ai_review()] if comments is CURRENT else comments
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "output"
             with patch.object(Path, "read_text", lambda path: self.PATCH_TEXT), \
                  patch.dict(os.environ, GITHUB_OUTPUT=str(output)), \
-                 patch.object(gate.GitHub, "read", side_effect=lambda path: pulls[path]), \
+                 patch.object(gate.GitHub, "read", side_effect=read), \
                  patch.object(gate, "read_comments", return_value=comments), \
                  patch.object(gate, "unresolved_threads", return_value=list(threads)), \
                  patch.object(gate.GitHub, "write") as write, \
@@ -629,8 +726,8 @@ class FinalReviewTest(unittest.TestCase):
                 ("draft", {"pr_update": {"draft": True}}, "closed or a draft", False),
                 ("moved", {"pr_update": {"head": {"sha": "c" * 40}}}, "changed during", False),
                 ("no review", {"comments": []}, "No completed AI review", False),
-                ("base moved", {"comments": [self.ai_review(base="d" * 40)]},
-                 "differs from the PR base", False),
+                ("base moved during verification", {"pr_update": {"base": {"sha": "d" * 40}}},
+                 "changed during", False),
                 ("open parent", {"pr_update": {"body": self.STACK_BODY},
                                  "parent": {"merged_at": None}},
                  "stacked parent PR #6 is not merged", False),
@@ -648,7 +745,7 @@ class FinalReviewTest(unittest.TestCase):
                 self.assertEqual(assess.called, assessed)
                 body = self.posted(outputs, write)
                 self.assertTrue(body.startswith(
-                    f"<!-- ai-verdict-withheld -->\n{gate.NOT_APPROVED_HEADING}"))
+                    f"<!-- ai-verdict-withheld -->\n\n{gate.NOT_APPROVED_HEADING}"))
                 self.assertIn("`aaaaaaaa`", body)
                 self.assertIn("[Workflow run](https://example/run)", body)
                 self.assertIn(text, body)
@@ -664,15 +761,32 @@ class FinalReviewTest(unittest.TestCase):
         self.assertIn("- [b.rs](https://github.com/o/r/2)", body)
         self.assertIn("/verdict", self.printed)
 
-    def test_withhold_comment_has_the_polished_format(self):
-        with contextlib.redirect_stdout(io.StringIO()):
-            outputs = gate.withhold(HEAD, "no review.", ["[a.rs:1](https://github.com/o/r/1): x"])
-        self.assertEqual(json.loads(outputs["withhold_body"]), "\n".join([
-            "<!-- ai-verdict-withheld -->", gate.NOT_APPROVED_HEADING, "",
-            "No review.", "", "- [a.rs:1](https://github.com/o/r/1): x", "",
-            gate.NOT_APPROVED_NOTE, "", "---",
-            "<sub>Reviewed `aaaaaaaa` \u00b7 [Workflow run](https://example/run)</sub>",
-            gate.EXPERIMENTAL_FOOTER]))
+    def test_verdict_stops_at_the_failed_check_and_shows_the_same_reason_in_actions(self):
+        # GIVEN: Each fixture fails at a different point in the verification sequence.
+        for passed, (check, kwargs) in enumerate((
+                ("PR state", {"pr_update": {"draft": True}}),
+                ("Stack", {"pr_update": {"body": self.STACK_BODY}, "parent": {"merged_at": None}}),
+                ("AI review", {"comments": [self.ai_review(counts=(0, 1, 0))]}),
+                ("Threads", {"threads": [self.OPEN_THREAD]}),
+                ("Feedback", {"assessed": ("missing evidence.", ["See the earlier reply."])}))):
+            with self.subTest(check), tempfile.TemporaryDirectory() as directory:
+                # WHEN: Run the read-only verifier with an Actions summary destination.
+                summary = Path(directory, "summary")
+                with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)):
+                    outputs, write, _ = self.verify_with(**kwargs)
+                body = self.posted(outputs, write)
+
+                # THEN: A quiet automatic run explains the same decision as an explicit verdict.
+                self.assertEqual(summary.read_text(), body + "\n")
+                self.assertEqual(body.count("<details>"), 2)
+                self.assertNotIn("<details open", body)
+                self.assertIn(f"❌ Failed ({check})</summary>", body)
+                self.assertEqual(body.count("| ✅ |"), passed)
+                self.assertEqual(body.count("| ❌ |"), 1)
+                self.assertIn(f"| {check} | ❌ |", body)
+                self.assertEqual(body.count("| — | Not run |"), 4 - passed)
+                self.assertIn(gate.NOT_APPROVED_NOTE, body)
+                self.assertNotIn("AI approval granted", body)
 
     def test_verify_logs_progress_without_workflow_commands(self):
         outputs, _, _ = self.verify_with()
@@ -690,7 +804,7 @@ class FinalReviewTest(unittest.TestCase):
 
     def test_withhold_body_is_one_bounded_json_line(self):
         with contextlib.redirect_stdout(io.StringIO()):
-            outputs = gate.withhold(HEAD, "because.", ["x" * 40_000])
+            outputs = gate.withhold(HEAD, "Feedback", "because.", ["x" * 40_000])
         body = json.loads(outputs["withhold_body"])
         self.assertLess(len(body), 31_000)
         self.assertTrue(body.endswith("[Truncated.]"))
@@ -911,6 +1025,43 @@ class FinalReviewTest(unittest.TestCase):
         return gate.verification_problems(
             comments, self.EVIDENCE, [base | decision for decision in decisions])
 
+    def test_answer_requires_a_later_substantive_human_reply_on_the_question(self):
+        # GIVEN: A trusted question about the old public API.
+        question = self.code_finding(1, "Question1")
+        answer = self.entry(2, "inline", author_type="User", in_reply_to_id=1,
+                            body="The templates were only exported within their module.")
+        decisions = [{"id": "inline-1", "status": "answered", "evidence_comment_id": "inline-2"},
+                     {"id": "inline-2", "status": "no_request"}]
+
+        # WHEN: The model cites an answer, validate both the request and its reply.
+        self.assertEqual(self.problems([question, answer], *decisions), [])
+
+        # THEN: Neither a code finding, a spoof nor an unrelated answer qualifies.
+        for request, reply in (
+            (self.code_finding(1), answer), (dict(question, author_type="User"), answer),
+            (question, dict(answer, body="Done")), (question, dict(answer, in_reply_to_id=7)),
+            (question, dict(answer, author_type="Bot")),
+        ):
+            self.assertTrue(self.problems([request, reply], *decisions))
+        self.assertTrue(self.problems([answer, question], *decisions))
+        self.assertTrue(self.problems([question], {"id": "inline-1", "status": "no_request"}))
+
+    def test_file_thread_requires_the_declared_pr_text_evidence(self):
+        # GIVEN: A description request uses a changed file as its discussion location.
+        thread = self.code_finding(1, "Nit1")
+        thread["path"] = "lib.rs"
+        thread["body"] = thread["body"].replace('{"head_sha"', '{"target": "description", "head_sha"')
+        fixed = {"id": "inline-1", "status": "fixed", "source": "description",
+                 "quote": "Retries are now bounded."}
+
+        # WHEN: The description contains the requested clarification.
+        self.assertEqual(self.problems([thread], fixed), [])
+
+        # THEN: Wrong evidence, missing text and copied markers fail.
+        self.assertTrue(self.problems([thread], dict(fixed, source="title", quote="fix: return errors")))
+        self.assertTrue(self.problems([thread], dict(fixed, quote="A missing line.")))
+        self.assertTrue(self.problems([dict(thread, author_type="User")], fixed))
+
     def test_inline_file_feedback_cannot_be_fixed_by_title_or_description(self):
         inline = self.entry(1, "inline", path="lib.rs", line=3)
         review = self.entry(2)
@@ -1025,25 +1176,22 @@ class FinalReviewTest(unittest.TestCase):
                                "evidence_comment_id": "conversation-11"})
         self.assertEqual(found, [])
 
-    def test_out_of_scope_notes_in_the_ai_summary_are_not_sent_to_the_verifier(self):
-        summary = self.ai_review(tail="## Out of scope / existing issues\n\n### [Blocker 9] Old\n"
-                                       "Pre-existing panic.\n")
-        assert "Pre-existing panic." in summary["body"]
-        sent = []
-        def capture(disc, patch_text):
-            sent.append(disc)
-        with patch.object(gate, "assess", side_effect=capture), \
-             patch.object(gate, "read_comments", return_value=[summary]), \
-             patch.object(gate, "unresolved_threads", return_value=[]), \
-             patch.object(gate.GitHub, "read", return_value={
-                 "state": "open", "draft": False, "head": {"sha": HEAD}, "base": {"sha": BASE},
-                 "title": "t", "body": "b"}), \
-             patch.object(Path, "read_text", lambda path: self.PATCH_TEXT), \
-             contextlib.redirect_stdout(io.StringIO()):
-            gate.verify("o/r", "7", HEAD, BASE)
-        self.assertNotIn("Pre-existing panic.", sent[0]["comments"][0]["body"])
-        self.assertIn("Pre-existing panic.", summary["body"])
-        self.assertEqual(sent[0]["comments"][0]["id"], summary["id"])
+    def test_only_trusted_summaries_and_legacy_bot_findings_are_excluded(self):
+        # GIVEN: A zero-finding assessment asks for confirmation, as on PR 4705.
+        summary = self.ai_review(100, tail="Can you confirm whether crate-root paths existed?")
+        spoof = self.ai_review(101, author="mallory")
+        thread = self.code_finding(7, "Question1")
+        legacy = dict(self.code_finding(8, "Nit2"), id="conversation-7981560203")
+        human = dict(legacy, id="conversation-9", author_type="User")
+        comments = [summary, spoof, thread, legacy, human]
+
+        # WHEN: Every thread is resolved.
+        outputs, _, assess = self.verify_with(comments=comments)
+
+        # THEN: Summary prose cannot block, but the approval still pins the whole discussion.
+        self.assertEqual(assess.call_args.args[0]["comments"], [spoof, thread, human])
+        self.assertEqual(outputs["fingerprint"], gate.fingerprint({
+            "title": "fix: title", "body": "body", "comments": comments}))
 
     # === Same-head metadata-only reviews ===
 
@@ -1239,10 +1387,12 @@ class FinalReviewTest(unittest.TestCase):
         result, body = self.run_report("")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(body.startswith(
-            f"<!-- ai-verdict-withheld -->\n{gate.NOT_APPROVED_HEADING}"))
+            f"<!-- ai-verdict-withheld -->\n\n{gate.NOT_APPROVED_HEADING}"))
         self.assertIn("[Workflow run](https://example/run)", body)
         self.assertIn(gate.NOT_APPROVED_NOTE, body)
         self.assertIn(gate.EXPERIMENTAL_FOOTER, body)
+        self.assertIn("retry `/verdict`", body)
+        self.assertNotIn("✅", body)
         result, body = self.run_report("{}")
         self.assertNotEqual(result.returncode, 0)
         self.assertIsNone(body)
@@ -1392,6 +1542,8 @@ class FinalReviewTest(unittest.TestCase):
                 ("0/0/0 complete", {"complete": True, "findings": [], "errors": []}, "true"),
                 ("0/0/1 nit only", {"complete": True, "findings": [{"severity": "Nit"}],
                                     "errors": []}, "true"),
+                ("question", {"complete": True, "findings": [{"severity": "Question"}],
+                              "errors": []}, "true"),
                 ("1 blocker", {"complete": True, "findings": [{"severity": "Blocker"}],
                                "errors": []}, "false"),
                 ("1 should fix", {"complete": True, "findings": [{"severity": "Should Fix"}],

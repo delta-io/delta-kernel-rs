@@ -174,9 +174,9 @@ class ReviewPromptTest(unittest.TestCase):
         self.assertIn("Update files 2 | Added and removed lines 4 | Rust match `field_or_parameter`",
                       summary)
         self.assertIn("Rust match `unknown`", metrics.summary([dict(scope, declaration="private")]))
-        over = metrics.summary([dict(scope, reason="line_limit", changed=201)])
+        over = metrics.summary([dict(scope, reason="line_limit", changed=501)])
         self.assertIn("Reason `line_limit`", over)
-        self.assertIn("Added and removed lines 201 | Rust match `n/a`", over)
+        self.assertIn("Added and removed lines 501 | Rust match `n/a`", over)
 
     def test_guide_pages_without_session_identity_cannot_prove_maintainer_coverage(self):
         # GIVEN: Both maintainers get a guide. The reader returns noncontiguous pages.

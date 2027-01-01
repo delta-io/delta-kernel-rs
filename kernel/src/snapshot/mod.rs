@@ -2019,10 +2019,10 @@ impl Snapshot {
     ///
     /// If a checkpoint already exists at this version, returns
     /// [`CheckpointWriteResult::AlreadyExists`] with the original snapshot unchanged.
-    /// Otherwise, writes a checkpoint parquet file and the `_last_checkpoint` file and returns
-    /// [`CheckpointWriteResult::Written`] with an updated [`SnapshotRef`] whose log segment
-    /// reflects the new checkpoint. Commits and compaction files subsumed by the checkpoint are
-    /// dropped from the returned snapshot.
+    /// Otherwise, writes the checkpoint and returns [`CheckpointWriteResult::Written`] with
+    /// an updated [`SnapshotRef`]. The returned snapshot drops commits and compaction files
+    /// covered by the checkpoint. Kernel publishes `_last_checkpoint` unless the snapshot
+    /// already observed a newer hint. In that case the returned snapshot keeps the newer hint.
     ///
     /// # Parameters
     /// - `engine`: Engine for data processing and I/O
@@ -2169,7 +2169,7 @@ impl Snapshot {
         );
         // TODO(#3828): Report separate outcome and duration metrics for `_last_checkpoint`
         // publication.
-        writer.finalize(engine, &info.last_checkpoint_stats)?;
+        writer.write_last_checkpoint(engine, &info.last_checkpoint_stats, info.v2_checkpoint)?;
 
         let checkpoint_log_path = ParsedLogPath::new(info.file_meta).ok_or_else(|| {
             KernelError::internal_error("Checkpoint path could not be parsed as a log path")
@@ -2380,6 +2380,7 @@ async fn commit(
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::num::NonZeroU64;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -4394,6 +4395,63 @@ mod tests {
         Snapshot::new(new_log_segment, baseline.table_configuration().clone()).unwrap()
     }
 
+    #[test]
+    fn scheduling_does_not_compare_v1_totals_with_root_size() {
+        // GIVEN: A V1 hint reports total bytes without a separate root size.
+        let table = TestTableBuilder::new()
+            .with_log_state(LogState::with_latest_version(1).with_checkpoint_at([1]))
+            .build()
+            .unwrap();
+        let engine = SyncEngine::new_with_store(table.store().clone());
+        let snapshot = Snapshot::builder_for(table.table_root())
+            .build(&engine)
+            .unwrap();
+        // WHEN: The listed root size changes.
+        let conflicting = snapshot_with_extra_files(&snapshot, |files, _| {
+            files.checkpoint_parts[0].location.size += 1;
+        });
+        // THEN: Scheduling accepts the V1 hint despite the changed listing.
+        let last_checkpoint_hint = conflicting
+            .reader()
+            .get_last_checkpoint_hint(&engine)
+            .unwrap()
+            .unwrap();
+        assert!(last_checkpoint_hint.v2_checkpoint.is_none());
+        assert!(last_checkpoint_hint.size_in_bytes.is_some());
+    }
+
+    #[test]
+    fn last_checkpoint_hint_matches_uuid_by_version_and_filename() {
+        // GIVEN: A snapshot with a UUID checkpoint and a matching hint.
+        let (table_root, _dir) =
+            crate::unit_test_utils::copy_test_table("v2-parquet-sidecars-struct-stats-only")
+                .unwrap();
+        let engine = SyncEngine::new();
+        let snapshot = Snapshot::builder_for(&table_root).build(&engine).unwrap();
+        let reader = snapshot.reader();
+        let mut stored_hint = snapshot.log_segment().checkpoint_hint().unwrap().clone();
+        let last_checkpoint_path = table_root
+            .to_file_path()
+            .unwrap()
+            .join("_delta_log/_last_checkpoint");
+
+        // WHEN: The stored size and part count conflict with the listing.
+        stored_hint.checksum = None;
+        stored_hint.parts = Some(2);
+        stored_hint.v2_checkpoint.as_mut().unwrap().size_in_bytes = Some(0);
+        std::fs::write(&last_checkpoint_path, stored_hint.to_json_bytes()).unwrap();
+
+        // THEN: The getter accepts the same UUID but rejects another at the same version.
+        let matching = reader.get_last_checkpoint_hint(&engine).unwrap();
+        assert_eq!(matching.as_ref(), Some(&stored_hint));
+        stored_hint.v2_checkpoint.as_mut().unwrap().path =
+            ParsedLogPath::new_uuid_parquet_checkpoint(&table_root, stored_hint.version)
+                .unwrap()
+                .filename;
+        std::fs::write(last_checkpoint_path, stored_hint.to_json_bytes()).unwrap();
+        assert!(reader.get_last_checkpoint_hint(&engine).unwrap().is_none());
+    }
+
     #[rstest]
     fn log_segment_stats_survives_snapshot_hint_and_incremental_update(
         #[values(None, Some(1), Some(3))] checkpoint: Option<u64>,
@@ -4437,5 +4495,72 @@ mod tests {
             .unwrap();
         let updated = Snapshot::builder_from(earlier).build(&engine).unwrap();
         assert_eq!(updated.log_segment_stats().unwrap(), expected);
+    }
+
+    // Commits v0..=v12 with a `_last_checkpoint` hint naming v10. Each case searches backward for
+    // the v2 checkpoint: one window at the default size, one window per version at size 1.
+    //   target_older_than_hint: checkpoints at v2 and v10. The hint is newer than the v5 target,
+    //     so the search runs from v5 down to v2: three more listings at size 1.
+    //   missing_hinted_checkpoint: a checkpoint only at v2, with the hint overwritten to name v10.
+    //     The latest build recovers by searching from v9 down to v2: seven more listings at size 1.
+    #[rstest]
+    #[case::target_older_than_hint(vec![2, 10], None, Some(5), 5, 3)]
+    #[case::missing_hinted_checkpoint(vec![2], Some(10), None, 12, 7)]
+    fn checkpoint_search_batch_size_controls_backward_search_listings(
+        #[case] checkpoints: Vec<Version>,
+        #[case] overwritten_hint_version: Option<Version>,
+        #[case] target_version: Option<Version>,
+        #[case] expected_version: Version,
+        #[case] extra_listings_at_size_one: u64,
+    ) {
+        // GIVEN commits v0..=v12 with the case's checkpoints and `_last_checkpoint` hint, built
+        // with an optional search window and counted storage operations
+        let table = TestTableBuilder::new()
+            .with_log_state(LogState::with_latest_version(12).with_checkpoint_at(checkpoints))
+            .build()
+            .unwrap();
+        if let Some(version) = overwritten_hint_version {
+            let hint = LastCheckpointHint {
+                version,
+                size: 1,
+                ..Default::default()
+            };
+            let hint_path = Url::parse(table.table_root())
+                .unwrap()
+                .join("_delta_log/_last_checkpoint")
+                .unwrap();
+            SyncEngine::new_with_store(table.store().clone())
+                .storage_handler()
+                .put(&hint_path, hint.to_json_bytes().into(), true)
+                .unwrap();
+        }
+        let build = |batch_size: Option<u64>| {
+            let engine =
+                CountingEngine::new(Arc::new(SyncEngine::new_with_store(table.store().clone())));
+            let mut builder = Snapshot::builder_for(table.table_root());
+            if let Some(version) = target_version {
+                builder = builder.at_version(version);
+            }
+            if let Some(batch_size) = batch_size {
+                builder =
+                    builder.with_checkpoint_search_batch_size(NonZeroU64::new(batch_size).unwrap());
+            }
+            let snapshot = builder.build(&engine).unwrap();
+            (snapshot, engine.storage.op_count())
+        };
+
+        // WHEN building with the default window and with a window of 1
+        let (default_snapshot, default_storage_ops) = build(None);
+        let (small_snapshot, small_storage_ops) = build(Some(1));
+
+        // THEN both use the v2 checkpoint, and the window of 1 costs one listing per extra version
+        for snapshot in [&default_snapshot, &small_snapshot] {
+            assert_eq!(snapshot.version(), expected_version);
+            assert_eq!(snapshot.log_segment().checkpoint_version, Some(2));
+        }
+        assert_eq!(
+            small_storage_ops,
+            default_storage_ops + extra_listings_at_size_one
+        );
     }
 }

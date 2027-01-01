@@ -425,7 +425,9 @@ mod tests {
         11, 12, &[12],
         Some(KernelError::StartVersionNotFound { requested: 11, earliest: 12 })
     )]
-    #[case::gap(11, 13, &[11, 13], Some(KernelError::MissingVersion(12)))]
+    #[case::gap(
+        11, 13, &[11, 13], Some(KernelError::CommitVersionGap { expected: 12, observed: 13 })
+    )]
     #[case::duplicate(
         11, 11, &[11, 11],
         Some(KernelError::invalid_log_segment("ascending_commit_files is not sorted"))
@@ -589,7 +591,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case::prefix_gap(&[0], &[2], 0, 2, KernelError::MissingVersion(1))]
+    #[case::prefix_gap(
+        &[0], &[2], 0, 2, KernelError::CommitVersionGap { expected: 1, observed: 2 }
+    )]
     #[case::missing_start(
         &[], &[2], 1, 2,
         KernelError::StartVersionNotFound { requested: 1, earliest: 2 }

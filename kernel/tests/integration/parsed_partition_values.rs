@@ -28,22 +28,23 @@ use delta_kernel::{Engine, Snapshot, SnapshotRef};
 use rstest::rstest;
 #[cfg(feature = "declarative-plans")]
 use test_utils::CapturingReporter;
-use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
+use test_utils::rstest_reuse::apply;
 use test_utils::table_builder::{
     DataLayoutConfig, FeatureSet, LogState, TableConfig, TestTableBuilder, partitioned,
-    unpartitioned, version_latest,
+    unpartitioned,
 };
 use test_utils::{
-    CountingReporter, add_commit, assert_result_error_with_message,
+    CountingReporter, TransactionTestHelper, add_commit, assert_result_error_with_message,
     create_default_engine_mt_executor, get_column, install_thread_local_metrics_reporter,
-    test_context, test_table_setup_mt,
+    test_all_txn_modes, test_table_setup_mt,
 };
 use url::Url;
 
 /// Typed partition values use physical names across column mapping modes, with or without a
 /// checkpoint.
-#[rstest]
+#[apply(test_all_txn_modes)]
 fn scan_metadata_emits_partition_values_parsed_across_column_mapping(
+    helper: impl TransactionTestHelper,
     #[values(
         ColumnMappingMode::None,
         ColumnMappingMode::Id,
@@ -69,13 +70,17 @@ fn scan_metadata_emits_partition_values_parsed_across_column_mapping(
     } else {
         TableConfig::new()
     };
-    let (engine, snapshot, _table) = test_context!(
-        log_state,
-        FeatureSet::empty().column_mapping(cm_str),
-        partitioned(),
-        table_config,
-        version_latest(),
-    );
+    let table = TestTableBuilder::new()
+        .with_log_state(log_state)
+        .with_features(FeatureSet::empty().column_mapping(cm_str))
+        .with_data_layout(partitioned())
+        .with_table_config(table_config)
+        .build_in(&helper)
+        .unwrap();
+    let engine = table.engine();
+    let snapshot = Snapshot::builder_for(table.table_root())
+        .build(&engine)
+        .unwrap();
 
     let schema = snapshot.schema();
     let scan = snapshot
@@ -197,7 +202,7 @@ fn assert_batch_sources(
     }
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::json_only(1, None, false, &[Some(ParsedColumnSource::Derived)])]
 #[case::checkpoint_with_native(
     1, Some(1), true, &[Some(ParsedColumnSource::Checkpoint)]
@@ -210,18 +215,25 @@ fn assert_batch_sources(
     &[Some(ParsedColumnSource::Checkpoint), Some(ParsedColumnSource::Derived)]
 )]
 fn scan_metadata_reports_partition_values_source(
+    helper: impl TransactionTestHelper,
     #[case] latest_version: u64,
     #[case] checkpoint_at: Option<u64>,
     #[case] write_stats_as_struct: bool,
     #[case] expected: &[Option<ParsedColumnSource>],
 ) {
-    let (engine, snapshot, _table) = test_context!(
-        LogState::with_latest_version(latest_version).maybe_with_checkpoint_at(checkpoint_at),
-        FeatureSet::empty(),
-        partitioned(),
-        TableConfig::new().write_stats_as_struct(write_stats_as_struct),
-        version_latest(),
-    );
+    let table = TestTableBuilder::new()
+        .with_log_state(
+            LogState::with_latest_version(latest_version).maybe_with_checkpoint_at(checkpoint_at),
+        )
+        .with_features(FeatureSet::empty())
+        .with_data_layout(partitioned())
+        .with_table_config(TableConfig::new().write_stats_as_struct(write_stats_as_struct))
+        .build_in(&helper)
+        .unwrap();
+    let engine = table.engine();
+    let snapshot = Snapshot::builder_for(table.table_root())
+        .build(&engine)
+        .unwrap();
     let scan = snapshot
         .scan_builder()
         .with_partition_values(PartitionValuesOptions::with_struct())
@@ -234,7 +246,7 @@ fn scan_metadata_reports_partition_values_source(
     );
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::predicate_only(
     partitioned(),
     false,
@@ -247,19 +259,24 @@ fn scan_metadata_reports_partition_values_source(
 #[case::no_struct_no_predicate(partitioned(), false, false, false, None)]
 #[case::unpartitioned_with_struct(unpartitioned(), true, false, false, None)]
 fn scan_metadata_partition_values_source_follows_emitted_column(
+    helper: impl TransactionTestHelper,
     #[case] data_layout: DataLayoutConfig,
     #[case] with_struct: bool,
     #[case] with_partition_predicate: bool,
     #[case] skip_stats: bool,
     #[case] expected: Option<ParsedColumnSource>,
 ) {
-    let (engine, snapshot, _table) = test_context!(
-        LogState::with_latest_version(1).with_checkpoint_at([1]),
-        FeatureSet::empty(),
-        data_layout,
-        TableConfig::new().write_stats_as_struct(true),
-        version_latest(),
-    );
+    let table = TestTableBuilder::new()
+        .with_log_state(LogState::with_latest_version(1).with_checkpoint_at([1]))
+        .with_features(FeatureSet::empty())
+        .with_data_layout(data_layout)
+        .with_table_config(TableConfig::new().write_stats_as_struct(true))
+        .build_in(&helper)
+        .unwrap();
+    let engine = table.engine();
+    let snapshot = Snapshot::builder_for(table.table_root())
+        .build(&engine)
+        .unwrap();
     let mut builder = snapshot.scan_builder();
     if with_struct {
         builder = builder.with_partition_values(PartitionValuesOptions::with_struct());
@@ -521,7 +538,7 @@ async fn empty_string_partition_pruning(#[values(false, true)] native_checkpoint
     );
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::default_utc(None, "2024-01-15 12:30:45.123456", "2024-01-15T12:30:45.123456Z")]
 #[case::explicit_utc(
     Some("UTC"),
@@ -570,6 +587,7 @@ async fn empty_string_partition_pruning(#[values(false, true)] native_checkpoint
 #[case::panama_historical(Some("America/Panama"), "1900-01-01 00:00:00", "1900-01-01T05:19:36Z")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
+    helper: impl TransactionTestHelper,
     #[case] tz: Option<&str>,
     #[case] timestamp: &str,
     #[values("none", "id", "name")] cm_mode: &str,
@@ -579,6 +597,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     // === Init a table with one file in a checkpoint and one in JSON ===
     let (_temp_dir, table_path, engine) = test_table_setup_mt().unwrap();
     let snapshot = create_timestamp_partition_table_with_parsed_partition(
+        &helper,
         &table_path,
         engine.as_ref(),
         cm_mode,
@@ -695,13 +714,12 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     );
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::utc_before(
     Predicate::from_expr(expr!(
         col("p_ts") < lit(Scalar::Timestamp(timestamp_micros("2024-01-15T16:00:00Z")))
     )),
-    None,
-    ("2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
+    (None, "2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
     &[
         ("offset-less-in-checkpoint.parquet", "2024-01-15T12:30:45.123456Z"),
         ("offset-less-in-json.parquet", "2024-01-15T12:30:45.123456Z"),
@@ -712,8 +730,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     Predicate::from_expr(expr!(
         col("p_ts") > lit(Scalar::Timestamp(timestamp_micros("2024-01-15T16:00:00Z")))
     )),
-    None,
-    ("2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
+    (None, "2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
     &[
         ("utc-in-checkpoint.parquet", "2024-01-15T18:30:45.123456Z"),
         ("utc-in-json.parquet", "2024-01-15T18:30:45.123456Z"),
@@ -724,8 +741,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     Predicate::from_expr(expr!(
         col("p_ts") < lit(Scalar::Timestamp(timestamp_micros("2024-01-15T16:00:00Z")))
     )),
-    Some("America/Los_Angeles"),
-    ("2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
+    (Some("America/Los_Angeles"), "2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
     &[("offset-less-in-checkpoint.parquet", "2024-01-15T12:30:45.123456Z")],
     true /* write_parsed_partition */
 )]
@@ -733,8 +749,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     Predicate::from_expr(expr!(
         col("p_ts") > lit(Scalar::Timestamp(timestamp_micros("2024-01-15T16:00:00Z")))
     )),
-    Some("America/Los_Angeles"),
-    ("2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
+    (Some("America/Los_Angeles"), "2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
     &[
         ("offset-less-in-json.parquet", "2024-01-15T20:30:45.123456Z"),
         ("utc-in-checkpoint.parquet", "2024-01-15T18:30:45.123456Z"),
@@ -746,8 +761,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     Predicate::from_expr(expr!(
         col("p_ts") < lit(Scalar::Timestamp(timestamp_micros("2024-01-15T16:00:00Z")))
     )),
-    Some("America/Los_Angeles"),
-    ("2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
+    (Some("America/Los_Angeles"), "2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
     &[],
     false /* write_parsed_partition */
 )]
@@ -755,8 +769,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     Predicate::from_expr(expr!(
         col("p_ts") == lit(Scalar::Timestamp(timestamp_micros("1940-01-01T10:00:00Z")))
     )),
-    Some("HST"),
-    ("1940-01-01 00:00:00", "1940-01-01T10:30:00Z"),
+    (Some("HST"), "1940-01-01 00:00:00", "1940-01-01T10:30:00Z"),
     &[
         ("offset-less-in-checkpoint.parquet", "1940-01-01T10:00:00Z"),
         ("offset-less-in-json.parquet", "1940-01-01T10:00:00Z"),
@@ -767,8 +780,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     Predicate::from_expr(expr!(
         col("p_ts") == lit(Scalar::Timestamp(timestamp_micros("1943-07-01T07:00:00Z")))
     )),
-    Some("MST"),
-    ("1943-07-01 00:00:00", "1943-07-01T06:00:00Z"),
+    (Some("MST"), "1943-07-01 00:00:00", "1943-07-01T06:00:00Z"),
     &[
         ("offset-less-in-checkpoint.parquet", "1943-07-01T07:00:00Z"),
         ("offset-less-in-json.parquet", "1943-07-01T07:00:00Z"),
@@ -779,8 +791,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     Predicate::from_expr(expr!(
         col("p_ts") == lit(Scalar::Timestamp(timestamp_micros("1900-01-01T05:00:00Z")))
     )),
-    Some("EST"),
-    ("1900-01-01 00:00:00", "1900-01-01T05:19:36Z"),
+    (Some("EST"), "1900-01-01 00:00:00", "1900-01-01T05:19:36Z"),
     &[
         ("offset-less-in-checkpoint.parquet", "1900-01-01T05:00:00Z"),
         ("offset-less-in-json.parquet", "1900-01-01T05:00:00Z"),
@@ -789,16 +800,18 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offset_less_timestamp_partition_predicates_with_json_and_checkpoint(
+    helper: impl TransactionTestHelper,
     #[case] predicate: Predicate,
-    #[case] tz: Option<&str>,
-    #[case] timestamps: (&str, &str),
+    #[case] timestamps: (Option<&str>, &str, &str),
     #[case] expected_files_and_timestamps: &[(&str, &str)],
     #[case] write_parsed_partition: bool,
     #[values(false, true)] parsed_struct_on_scan: bool,
     #[values("none", "id", "name")] cm_mode: &str,
 ) {
+    let (tz, offset_less_timestamp, utc_timestamp) = timestamps;
     let (_temp_dir, table_path, engine) = test_table_setup_mt().unwrap();
     let snapshot = create_timestamp_partition_table_with_parsed_partition(
+        &helper,
         &table_path,
         engine.as_ref(),
         cm_mode,
@@ -810,11 +823,11 @@ async fn offset_less_timestamp_partition_predicates_with_json_and_checkpoint(
         &[
             TimestampPartitionFile {
                 filename: "offset-less-in-checkpoint.parquet",
-                timestamp: timestamps.0,
+                timestamp: offset_less_timestamp,
             },
             TimestampPartitionFile {
                 filename: "utc-in-checkpoint.parquet",
-                timestamp: timestamps.1,
+                timestamp: utc_timestamp,
             },
         ],
     )
@@ -829,11 +842,11 @@ async fn offset_less_timestamp_partition_predicates_with_json_and_checkpoint(
         &[
             TimestampPartitionFile {
                 filename: "offset-less-in-json.parquet",
-                timestamp: timestamps.0,
+                timestamp: offset_less_timestamp,
             },
             TimestampPartitionFile {
                 filename: "utc-in-json.parquet",
-                timestamp: timestamps.1,
+                timestamp: utc_timestamp,
             },
         ],
     )
@@ -895,13 +908,14 @@ async fn offset_less_timestamp_partition_predicates_with_json_and_checkpoint(
 
 // Declarative scan and scan.execute() require timezone support when the table is
 // timestamp partitioned.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::unpartitioned(vec![])]
 #[case::timestamp(vec![("ts", DataType::TIMESTAMP)])]
 #[case::timestamp_ntz(vec![("ts_ntz", DataType::TIMESTAMP_NTZ)])]
 #[case::integer(vec![("id", DataType::INTEGER)])]
 #[case::string(vec![("category", DataType::STRING)])]
 fn different_scans_require_timezone_support_only_for_timestamp_partitions(
+    helper: impl TransactionTestHelper,
     #[values("UTC", "America/Los_Angeles", "+05:30")] tz: &str,
     #[values(false, true)] parsed_struct: bool,
     #[case] partition_columns: Vec<(&str, DataType)>,
@@ -921,7 +935,7 @@ fn different_scans_require_timezone_support_only_for_timestamp_partitions(
             nullable "value": INTEGER,
         })
         .with_partition_columns(partition_names)
-        .build()
+        .build_in(&helper)
         .unwrap();
     let engine = Arc::new(table.engine());
     let snapshot = Snapshot::builder_for(table.table_root())
@@ -991,11 +1005,12 @@ fn different_scans_require_timezone_support_only_for_timestamp_partitions(
     }
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::unpartitioned(vec![], false /* expect_transform */)]
 #[case::not_timestamp_partition(vec!["category", "ts_ntz"], true /* expect_transform */)]
 #[case::timestamp_partition(vec!["ts"], false /* expect_transform */)]
 fn timestamp_timezone_controls_row_transforms(
+    helper: impl TransactionTestHelper,
     #[case] partition_columns: Vec<&str>,
     #[case] expect_transform: bool,
     #[values("UTC", "America/Los_Angeles", "+05:30")] timezone: &str,
@@ -1011,7 +1026,7 @@ fn timestamp_timezone_controls_row_transforms(
         })
         .with_partition_columns(partition_columns)
         .with_data(1, 3)
-        .build()
+        .build_in(&helper)
         .unwrap();
     let engine = Arc::new(table.engine());
     let snapshot = Snapshot::builder_for(table.table_root())
@@ -1045,15 +1060,21 @@ fn timestamp_timezone_controls_row_transforms(
     }
 }
 
-#[test]
-fn scan_metadata_ignores_invalid_timestamp_timezone_for_unpartitioned_table() {
-    let (engine, snapshot, _table) = test_context!(
-        LogState::with_latest_version(1),
-        FeatureSet::empty(),
-        unpartitioned(),
-        TableConfig::new(),
-        version_latest(),
-    );
+#[apply(test_all_txn_modes)]
+fn scan_metadata_ignores_invalid_timestamp_timezone_for_unpartitioned_table(
+    helper: impl TransactionTestHelper,
+) {
+    let table = TestTableBuilder::new()
+        .with_log_state(LogState::with_latest_version(1))
+        .with_features(FeatureSet::empty())
+        .with_data_layout(unpartitioned())
+        .with_table_config(TableConfig::new())
+        .build_in(&helper)
+        .unwrap();
+    let engine = table.engine();
+    let snapshot = Snapshot::builder_for(table.table_root())
+        .build(&engine)
+        .unwrap();
     let scan = snapshot
         .scan_builder()
         .with_partition_values(
@@ -1072,17 +1093,18 @@ fn scan_metadata_ignores_invalid_timestamp_timezone_for_unpartitioned_table() {
     assert_eq!(file_count, 1);
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::invalid_zone("2024-01-15 12:30:45", "Not/AZone", "Not/AZone")]
 #[case::invalid_timestamp("not a timestamp", "America/Los_Angeles", "not a timestamp")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timezone_aware_parsed_partition_values_report_invalid_input(
+    helper: impl TransactionTestHelper,
     #[case] raw_timestamp: &str,
     #[case] timestamp_timezone: &str,
     #[case] expected_error: &str,
 ) {
     let (_temp_dir, table_path, engine) = test_table_setup_mt().unwrap();
-    let snapshot = create_timestamp_partition_table(&table_path, engine.as_ref(), "none");
+    let snapshot = create_timestamp_partition_table(&helper, &table_path, engine.as_ref(), "none");
     insert_raw_timestamp_partitions(
         &snapshot,
         &[TimestampPartitionFile {
@@ -1117,43 +1139,50 @@ async fn timezone_aware_parsed_partition_values_report_invalid_input(
 }
 
 fn create_timestamp_partition_table(
+    helper: &impl TransactionTestHelper,
     table_path: &str,
     engine: &dyn Engine,
     cm_mode: &str,
 ) -> SnapshotRef {
     create_timestamp_partition_table_with_parsed_partition(
-        table_path, engine, cm_mode, true, /* write_parsed_partition */
+        helper, table_path, engine, cm_mode, true, /* write_parsed_partition */
     )
 }
 
 fn create_timestamp_partition_table_with_parsed_partition(
+    helper: &impl TransactionTestHelper,
     table_path: &str,
     engine: &dyn Engine,
     cm_mode: &str,
     write_parsed_partition: bool,
 ) -> SnapshotRef {
+    let state = helper.new_state(None);
     let schema = schema_ref! {
         nullable "p_ts": TIMESTAMP,
         nullable "p_ntz": TIMESTAMP_NTZ,
         nullable "p_int": INTEGER,
         nullable "value": INTEGER,
     };
-    create_table(table_path, schema, "Test/1.0", true)
-        .with_data_layout(DataLayout::partitioned(["p_ts", "p_ntz", "p_int"]))
-        .with_table_properties([
-            ("delta.columnMapping.mode", cm_mode),
-            (
-                "delta.checkpoint.writeStatsAsStruct",
-                if write_parsed_partition {
-                    "true"
-                } else {
-                    "false"
-                },
-            ),
-        ])
-        .build(engine)
-        .unwrap()
-        .commit(engine, &FileSystemCommitter)
+    let txn = helper
+        .build_txn(
+            create_table(table_path, schema, "Test/1.0", true)
+                .with_data_layout(DataLayout::partitioned(["p_ts", "p_ntz", "p_int"]))
+                .with_table_properties([
+                    ("delta.columnMapping.mode", cm_mode),
+                    (
+                        "delta.checkpoint.writeStatsAsStruct",
+                        if write_parsed_partition {
+                            "true"
+                        } else {
+                            "false"
+                        },
+                    ),
+                ]),
+            engine,
+        )
+        .unwrap();
+    helper
+        .commit(txn, engine, &FileSystemCommitter, &state)
         .unwrap()
         .unwrap_post_commit_snapshot()
 }

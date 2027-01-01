@@ -17,6 +17,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import yaml
+
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 try:
@@ -33,7 +35,7 @@ class SourceContextTest(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.roots = {}
         env = {}
-        for repository in ("pr", "delta", "guidance"):
+        for repository in ("pr", "delta", "iceberg", "guidance"):
             root = self.root / repository
             root.mkdir()
             self.roots[repository] = root
@@ -359,6 +361,41 @@ class SourceContextTest(unittest.TestCase):
         self.assertIn(
             "Error: source line 1 exceeds",
             self.source_context.read_source_file("guidance", "wide.md"),
+        )
+
+    def test_iceberg_reference_is_readable_and_wired_in_workflow(self):
+        # GIVEN: an Iceberg format spec file inside the configured ICEBERG_SOURCE_ROOT.
+        spec = self.roots["iceberg"] / "format" / "spec.md"
+        spec.parent.mkdir(parents=True)
+        spec.write_text("# Iceberg Table Spec V4\n", encoding="utf-8")
+
+        # WHEN: listing, searching, and reading via repository="iceberg".
+        listed = self.source_context.list_source_files("iceberg", "format")
+        found = self.source_context.search_source_code("iceberg", "V4", "format")
+        read = self.source_context.read_source_file("iceberg", "format/spec.md")
+
+        # THEN: all three tools access the bounded iceberg checkout and ai-review.yml wires it.
+        self.assertIn("format/spec.md", listed)
+        self.assertIn("format/spec.md:1: # Iceberg Table Spec V4", found)
+        self.assertIn("1\t# Iceberg Table Spec V4", read)
+        workflow = yaml.safe_load(
+            (Path(__file__).parents[2] / "workflows" / "ai-review.yml").read_text()
+        )
+        steps = workflow["jobs"]["review"]["steps"]
+        checkout_step = next(
+            step
+            for step in steps
+            if (step.get("with") or {}).get("repository") == "apache/iceberg"
+        )
+        self.assertTrue(checkout_step.get("continue-on-error"))
+        self.assertEqual(checkout_step["with"]["sparse-checkout"], "format/spec.md")
+        self.assertFalse(checkout_step["with"]["sparse-checkout-cone-mode"])
+        self.assertFalse(checkout_step["with"]["persist-credentials"])
+        checkout_path = checkout_step["with"]["path"]
+        run_step = next(step for step in steps if step.get("id") == "run_review")
+        self.assertEqual(
+            run_step["env"]["ICEBERG_SOURCE_ROOT"],
+            f"${{{{ github.workspace }}}}/{checkout_path}",
         )
 
     def test_oversized_line_in_mid_file_can_be_skipped(self):

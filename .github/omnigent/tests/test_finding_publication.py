@@ -13,6 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parents[1]))
 try:
     import finding_publication
+    from inline_review import validate_report
     from finding_publication import (
         PublicationError, collect_findings, complete_review, publish_findings,
     )
@@ -68,7 +69,7 @@ class FakeGitHub:
             return item.copy()
         inline = "/pulls/" in path
         failure = next((kind for key, kind in self.failures.items() if f'"id": "{key}"' in payload["body"]), None)
-        if failure == "reject" and inline:
+        if (failure == "reject" and "line" in payload) or failure == "reject-all":
             raise PublicationError("HTTP 422", ambiguous=False)
         if failure == "ambiguous-missing":
             raise PublicationError("response lost")
@@ -136,10 +137,6 @@ class FindingPublicationTest(unittest.TestCase):
                     self.assertEqual(body.count(note["body"]), 1)
                     self.assertEqual(body.count("One existing issue."), 1)
                 self.assertIn(f"🔧 {len(findings)} Should Fix", github.issues[0]["body"])
-                feedback = finding_publication.strip_out_of_scope_sections(github.issues[0]["body"])
-                self.assertNotIn("The helper drops read errors.", feedback)
-                self.assertIn("One existing issue.", feedback)
-                self.assertIn("Full AI review", feedback)
 
     def test_headings_in_evidence_never_create_new_findings_or_change_scope(self):
         github = FakeGitHub()
@@ -149,25 +146,24 @@ class FindingPublicationTest(unittest.TestCase):
         self.assertTrue(record["complete"], record["errors"])
         self.assertEqual(len(github.inline), 1)
         self.assertEqual(len(github.issues), 1)
-        feedback = finding_publication.strip_out_of_scope_sections(github.issues[0]["body"])
-        self.assertIn(example, feedback)
+        self.assertIn(example, github.issues[0]["body"])
         self.assertIn(example, github.inline[0]["body"])
         self.assertIn(example, complete_review(report(entries)))
         self.assertEqual(strip_review_body(github.issues[0]["body"]), example)
 
-    def test_two_threads_and_three_conversation_findings_have_confirmed_destinations(self):
+    def test_two_line_and_three_file_findings_have_confirmed_destinations(self):
         github = FakeGitHub()
         entries = [finding("Nit1"), finding("Nit2", "Another claim.", line=2)]
         entries += [finding("ShouldFix1", "Derive this value once.", line=None)]
         entries += [finding(f"Nit{i}", f"PR-wide claim {i}.", line=None) for i in (3, 4)]
         record = publish(github, entries)
         self.assertTrue(record["complete"], record["errors"])
-        self.assertEqual(len(github.inline), 2)
-        self.assertEqual(len(github.issues), 4)
+        self.assertEqual(len(github.inline), 5)
+        self.assertEqual(len(github.issues), 1)
         self.assertTrue(all(item["url"] for item in record["findings"]))
         main = github.issues[0]["body"]
-        order = ["## 🤖 AI Review 🧐", "🛑 0 Blockers · 🔧 1 Should Fix · 💡 4 Nits",
-                 "<summary>Overall assessment", "<summary>Key findings", "<sub>Reviewed", "Full AI review"]
+        order = ["## AI Review - ❌ Changes required for AI approval", "🛑 0 Blockers · 🔧 1 Should Fix · 💡 4 Nits",
+                 "<details><summary>Key findings", "<details><summary>Overall assessment", "<sub>Reviewed", "Full AI review"]
         offsets = [main.index(part) for part in order]
         self.assertEqual(offsets, sorted(offsets))
         self.assertNotIn("\n---\n", main)
@@ -180,6 +176,8 @@ class FindingPublicationTest(unittest.TestCase):
         self.assertEqual(main.count("[Should Fix 1]"), 1)
         self.assertNotIn("[Nit 1]", main)
         self.assertIn("https://github.com/example/project/pull/1/checks", main)
+        self.assertIn("| Fix | Derive this value once. |", main)
+        self.assertIn("then run `/review`", main)
 
     def test_every_valid_anchor_is_posted_beyond_twelve_findings(self):
         github = FakeGitHub()
@@ -229,19 +227,72 @@ class FindingPublicationTest(unittest.TestCase):
                 if meta_hash:
                     expected["metadata_hash"] = meta_hash
                 self.assertEqual(source, expected)
+                self.assertEqual("PR title and description only" in github.issues[0]["body"],
+                                 metadata_only)
 
-    def test_out_of_scope_sections_are_stripped_from_a_published_summary(self):
-        body = format_review_summary(
-            overview="Fine.", head_sha=HEAD_SHA, findings=[], run_url=RUN_URL,
-            out_of_scope="## Out of scope / existing issues\n\n### [Blocker 1] Old\nPanics.")
-        self.assertIn("Panics.", body)
-        stripped = finding_publication.strip_out_of_scope_sections(body)
-        self.assertNotIn("Panics.", stripped)
-        self.assertIn("Overall assessment", stripped)
+    def test_question_on_deleted_line_and_pr_text_request_have_distinct_threads(self):
+        # GIVEN: A contested macro export and a separate request about the PR description.
+        github = FakeGitHub()
+        entries = [dict(finding("Question1", "Did the crate-root paths exist?"), side="LEFT"),
+                   dict(finding("Nit1", "Name the affected imports.", line=None),
+                        target="description")]
+        payload = validate_report(json.dumps(report(entries)))
 
-    def test_unmatched_out_of_scope_start_preserves_the_entire_summary(self):
-        body = f"Assessment\n{finding_publication.OUT_OF_SCOPE_START}\nA second concern."
-        self.assertEqual(finding_publication.strip_out_of_scope_sections(body), body)
+        # WHEN: The same report is published twice.
+        first = publish(github, **payload)
+        second = publish(github, **payload)
+
+        # THEN: Only the assessment and links live in Conversation.
+        self.assertTrue(first["complete"])
+        self.assertEqual(len(github.issues), 1)
+        main = github.issues[0]["body"]
+        self.assertIn("[Question 1]", main)
+        self.assertIn("| Answer | Did the crate-root paths exist? |", main)
+        self.assertIn("AI approval is separate", main)
+        self.assertNotIn("Changes required", main)
+        question, description = github.inline
+        self.assertEqual((question["line"], question["side"]), (1, "LEFT"))
+        self.assertEqual(description["subject_type"], "file")
+        self.assertEqual(description["path"], "file.rs")
+        self.assertNotIn("line", description)
+        self.assertNotIn("side", description)
+        self.assertIn('"target": "description"', description["body"])
+        self.assertEqual([f["delivery"] for f in second["findings"]], ["reused", "reused"])
+        with self.assertRaises(ValueError):
+            validate_report(json.dumps(report([dict(entries[0], target="source")])))
+
+    def test_legacy_conversation_finding_does_not_replace_a_thread(self):
+        github = FakeGitHub()
+        publish(github, [finding(line=42)])
+        github.issues.append(github.inline.pop())
+        record = publish(github, [finding(line=42)])
+        self.assertEqual(record["findings"][0]["delivery"], "new")
+        self.assertEqual(github.inline[0]["subject_type"], "file")
+
+    def test_metadata_only_and_code_requests_keep_distinct_evidence_requirements(self):
+        # GIVEN: An unanchored PR text request has no explicit title or description target.
+        github = FakeGitHub()
+        entries = [finding(line=None)]
+        publish(github, entries, metadata_only=True)
+
+        # WHEN: A full review makes an identically worded request about code.
+        code = publish(github, entries)
+        repeated = publish(github, entries, metadata_only=True)
+
+        # THEN: Only the metadata review reuses the PR text thread.
+        self.assertEqual(code["findings"][0]["delivery"], "new")
+        self.assertEqual(repeated["findings"][0]["delivery"], "reused")
+        self.assertEqual(len(github.inline), 2)
+
+    def test_missing_or_rejected_file_does_not_complete_the_review(self):
+        for diff in ("", DIFF):
+            with self.subTest(diff=diff):
+                github = FakeGitHub()
+                github.failures["Nit1"] = "reject-all"
+                record = publish(github, [finding()], github_pr_patch=diff)
+                self.assertFalse(record["complete"])
+                self.assertEqual(len(github.issues), 1)
+                self.assertNotIn("ai-review-revision", github.issues[0]["body"])
 
     def test_copied_markers_from_untrusted_authors_are_not_reused_or_updated(self):
         authors = (
@@ -270,9 +321,9 @@ class FindingPublicationTest(unittest.TestCase):
                     for method, path, _ in github.writes
                 ))
 
-    def test_left_findings_use_conversation_when_the_two_diff_sections_differ(self):
+    def test_left_findings_use_file_threads_when_the_two_diff_sections_differ(self):
         wider_diff = DIFF.replace("@@ -1,2 +1,2 @@", "@@ -1,3 +1,3 @@") + " more context\n"
-        for pr_change_patch, expected in ((DIFF, "inline"), (wider_diff, "conversation")):
+        for pr_change_patch, expected in ((DIFF, "inline"), (wider_diff, "file")):
             with self.subTest(placement=expected):
                 github = FakeGitHub()
                 record = publish(
@@ -281,11 +332,11 @@ class FindingPublicationTest(unittest.TestCase):
 
                 self.assertTrue(record["complete"], record["errors"])
                 self.assertEqual(record["findings"][0]["placement"], expected)
-                self.assertEqual(bool(github.inline), expected == "inline")
+                self.assertEqual(len(github.inline), 1)
                 if expected == "inline":
                     self.assertNotIn("Location:", github.inline[0]["body"])
                 else:
-                    self.assertIn("`file.rs:1` (old side)", github.issues[1]["body"])
+                    self.assertIn("`file.rs:1` (old side)", github.inline[0]["body"])
 
     def test_publisher_cli_preserves_embedded_carriage_returns_in_both_diff_inputs(self):
         raw_diff = DIFF.replace("+new\n", "+first\rstill first\n").encode()
@@ -321,9 +372,9 @@ class FindingPublicationTest(unittest.TestCase):
 
                 record = json.loads(paths["output"].read_text())
                 self.assertTrue(record["complete"], record["errors"])
-                self.assertEqual(github.inline, [])
-                self.assertEqual(record["findings"][0]["placement"], "conversation")
-                self.assertEqual(len(github.issues), 2)
+                self.assertEqual(github.inline[0]["subject_type"], "file")
+                self.assertEqual(record["findings"][0]["placement"], "file")
+                self.assertEqual(len(github.issues), 1)
 
     def test_invalid_runner_revisions_prevent_publication(self):
         for field in ("review_base_sha", "head_sha"):
@@ -333,15 +384,15 @@ class FindingPublicationTest(unittest.TestCase):
                     publish(github, [finding()], **{field: "invalid"})
                 self.assertEqual(github.writes, [])
 
-    def test_unmappable_coordinates_keep_distinct_discussions_in_conversation(self):
+    def test_unmappable_coordinates_keep_distinct_file_threads(self):
         github = FakeGitHub()
         entries = [finding("ShouldFix1", line=300), finding("Nit1", "PR title.", line=None)]
         record = publish(github, entries)
         self.assertTrue(record["complete"])
-        self.assertEqual(len(github.inline), 0)
-        self.assertEqual(len(github.issues), 3)
-        self.assertIn("A retained claim.", github.issues[1]["body"])
-        self.assertIn("PR title.", github.issues[2]["body"])
+        self.assertEqual(len(github.inline), 2)
+        self.assertEqual(len(github.issues), 1)
+        self.assertIn("A retained claim.", github.inline[0]["body"])
+        self.assertIn("PR title.", github.inline[1]["body"])
 
     def test_long_paths_reuse_the_original_unanchored_discussion(self):
         github = FakeGitHub()
@@ -359,9 +410,9 @@ class FindingPublicationTest(unittest.TestCase):
         entries = [finding(body="Retained claim.\n\nSuggested fix: change it.")]
         record = publish(github, entries)
         self.assertTrue(record["complete"])
-        self.assertEqual(len(github.inline), 0)
-        self.assertEqual(len(github.issues), 2)
-        self.assertNotIn("<details>", github.issues[1]["body"])
+        self.assertEqual(github.inline[0]["subject_type"], "file")
+        self.assertEqual(len(github.issues), 1)
+        self.assertNotIn("<details>", github.inline[0]["body"])
         check = complete_review(report(entries))
         self.assertIn("Retained claim.", check)
         self.assertNotIn("New finding comments:", check)
@@ -376,6 +427,10 @@ class FindingPublicationTest(unittest.TestCase):
         self.assertIsNone(record["findings"][0]["url"])
         self.assertIn("could not be confirmed", record["findings"][0]["error"])
         self.assertEqual(len(github.reads), 3)
+        main = github.issues[0]["body"]
+        self.assertIn("Review incomplete", main)
+        self.assertIn("Finding counts unavailable.", main)
+        self.assertNotIn("No Blocker", main)
 
     def test_unobserved_write_stays_incomplete_and_retry_reuses_prior_success(self):
         github = FakeGitHub()
@@ -406,6 +461,96 @@ class FindingPublicationTest(unittest.TestCase):
                 main = github.issues[-1]["body"]
                 self.assertEqual("existing thread" in main, severity != "Nit")
 
+    def test_rephrased_finding_reuses_verified_prior_comment(self):
+        # GIVEN: A trusted inline finding on the first revision.
+        github = FakeGitHub()
+        publish(github, [finding(body="The helper rustdoc permits rejecting valid bounds.")])
+        original = github.inline[0].copy()
+        # WHEN: The next report rephrases the issue and supplies the prior ID.
+        repeat = dict(finding(body="Document that all supported bounds must be accepted."),
+                      prior_comment_id=str(original["id"]))
+        entries = validate_report(json.dumps(report([repeat])))["findings"]
+        result = publish(github, entries, run_url=RUN_URL + "2", head_sha="c" * 40)
+        # THEN: Publication points to the unchanged original comment.
+        self.assertEqual(github.inline, [original])
+        self.assertEqual(result["findings"][0]["delivery"], "reused")
+        self.assertEqual(result["findings"][0]["url"], original["html_url"])
+
+    def test_invalid_prior_comment_ids_fail_report_validation(self):
+        for invalid in (None, 2, "", "2.0", "0", "0123", "-1", " 1"):
+            with self.assertRaisesRegex(ValueError, "Invalid prior"):
+                validate_report(json.dumps(report([dict(finding(), prior_comment_id=invalid)])))
+
+    def test_prior_comment_cannot_hide_a_different_or_unverified_finding(self):
+        for change in ({"path": "other.rs"}, {"line": None}, {"line": 2}, {"side": "LEFT"},
+                       {"subject_type": "file"}, {"in_reply_to_id": 9}, {"id": 12345},
+                       {"user": {"login": "someone", "type": "User"}}):
+            with self.subTest(change=change):
+                # GIVEN: A reworded finding names a published root.
+                github = FakeGitHub()
+                publish(github, [finding()])
+                repeat = dict(finding(body="Rephrased."), prior_comment_id=str(github.inline[0]["id"]))
+                # WHEN: The stored comment fails a trust or location check.
+                github.inline[0].update(change)
+                result = publish(github, [repeat], run_url=RUN_URL + "2")
+                # THEN: The publisher opens a separate discussion.
+                self.assertEqual(result["findings"][0]["delivery"], "new")
+
+    def test_repeated_left_or_unanchored_findings_cannot_use_a_prior_id(self):
+        for side in ("LEFT", None):
+            with self.subTest(side=side):
+                # GIVEN: An old deletion or a comment whose current line is unavailable.
+                github = FakeGitHub()
+                publish(github, [dict(finding(), side="LEFT")])
+                root = github.inline[0]
+                if side is None:
+                    root["line"] = None
+                # WHEN: A rephrased finding names the old discussion.
+                repeat = dict(finding(body="Rephrased.", line=1 if side else None),
+                              side=side, prior_comment_id=str(root["id"]))
+                result = publish(github, [repeat], run_url=RUN_URL + "2")
+                # THEN: Only current RIGHT lines qualify for semantic reuse.
+                self.assertEqual(result["findings"][0]["delivery"], "new")
+
+    def test_prior_comment_rejects_pr_text_metadata_and_invalid_markers(self):
+        for marker, current, metadata_only in (
+            ({"target": "title"}, {}, False), ({"metadata_only": True}, {}, False),
+            ({"fingerprint": "z" * 64}, {}, False), ({"id": "Bogus"}, {}, False),
+            ({}, {"target": "description"}, False), ({}, {}, True),
+        ):
+            with self.subTest(marker=marker, current=current, metadata_only=metadata_only):
+                # GIVEN: A trusted inline root with otherwise matching coordinates.
+                github = FakeGitHub()
+                publish(github, [finding()])
+                root = github.inline[0]
+                match = finding_publication._FINDING_MARKER.search(root["body"])
+                data = json.loads(match[1])
+                root["body"] = root["body"].replace(match[1], json.dumps(data | marker))
+
+                # WHEN: A proposed repeat has incompatible metadata on either side.
+                repeat = dict(finding(body="Rephrased."), prior_comment_id=str(root["id"]), **current)
+                result = publish(github, [repeat], run_url=RUN_URL + "2", metadata_only=metadata_only)
+
+                # THEN: The proposal cannot redirect publication to the old discussion.
+                self.assertEqual(result["findings"][0]["delivery"], "new")
+                self.assertNotEqual(result["findings"][0]["url"], root["html_url"])
+
+    def test_prior_comment_is_reserved_for_one_finding_of_matching_severity(self):
+        # GIVEN: A blocker and two nits all propose the same prior nit.
+        for extra in (finding("Nit3"), None):
+            github = FakeGitHub()
+            publish(github, [finding()])
+            prior = str(github.inline[0]["id"])
+            entries = [dict(finding(label, label), prior_comment_id=prior)
+                       for label in ("Blocker1", "Nit1", "Nit2")]
+            # WHEN: An exact match may also appear later in the report.
+            if extra:
+                entries.append(extra)
+            result = publish(github, entries, run_url=RUN_URL + "2")
+            # THEN: The exact match has priority, otherwise the first nit wins.
+            expected = ["new", "new", "new", "reused"] if extra else ["new", "reused", "new"]
+            self.assertEqual([f["delivery"] for f in result["findings"]], expected)
+
     def test_labels_do_not_identify_different_findings_on_later_runs(self):
         github = FakeGitHub()
         publish(github, [finding()])
@@ -413,10 +558,10 @@ class FindingPublicationTest(unittest.TestCase):
         self.assertTrue(record["complete"])
         self.assertEqual(len(github.inline), 2)
 
-    def test_rule_citation_changes_reuse_existing_inline_and_conversation_comments(self):
-        for placement in ("inline", "conversation"):
+    def test_rule_citation_changes_reuse_existing_inline_and_file_comments(self):
+        for placement in ("inline", "file"):
             with self.subTest(placement=placement):
-                # GIVEN: The changed-line location selects inline or conversation delivery.
+                # GIVEN: The changed-line location selects inline or file-level delivery.
                 github = FakeGitHub()
                 line = 1 if placement == "inline" else 42
                 first = publish(github, [finding(line=line)])
@@ -433,10 +578,7 @@ class FindingPublicationTest(unittest.TestCase):
                         self.assertEqual(retained["url"], original["url"])
                         self.assertEqual(retained["fingerprint"], original["fingerprint"])
                         self.assertEqual(retained["body"], entry["body"])
-                comments = github.inline if placement == "inline" else [
-                    item for item in github.issues if "<!-- ai-review-finding " in item["body"]
-                ]
-                self.assertEqual(len(comments), 1)
+                self.assertEqual(len(github.inline), 1)
 
     def test_rule_citation_survives_collection_and_visible_publication(self):
         # GIVEN: A finding with evidence, attribution, and a rule citation.
@@ -444,19 +586,17 @@ class FindingPublicationTest(unittest.TestCase):
             "Claim.\n\nExplanation: Evidence.\n\nSuggested fix: use x.\n\n"
             "Raised by: delta-protocol-reviewer\n\nRule: rule_01"
         )
-        for placement in ("inline", "conversation"):
+        for placement in ("inline", "file"):
             with self.subTest(placement=placement):
                 line = 1 if placement == "inline" else 42
                 github = FakeGitHub()
-                # WHEN: Its changed-line location selects inline or conversation delivery.
+                # WHEN: Its changed-line location selects inline or file-level delivery.
                 entries = [finding("ShouldFix1", body, line=line)]
                 record = publish(github, entries)
                 # THEN: The citation stays visible without changing the finding's identity.
                 self.assertTrue(record["complete"], record["errors"])
                 self.assertEqual(record["findings"][0]["body"], body)
-                comment = (
-                    github.inline if placement == "inline" else github.issues[1:]
-                )[0]["body"]
+                comment = github.inline[0]["body"]
                 self.assertIn("**[Should Fix 1]** Claim.", comment)
                 self.assertIn("**Explanation:** Evidence.", comment)
                 self.assertIn("**Suggested fix:** use x.", comment)
@@ -549,6 +689,19 @@ class FindingPublicationTest(unittest.TestCase):
         self.assertEqual(strip_review_body(body), "Changes a call.")
         self.assertNotIn("<summary>Key findings", body)
         self.assertIn("0 Blockers", body)
+        self.assertIn("AI approval is separate", body)
+        self.assertIn(f"[Check the verdict in Actions]({RUN_URL})", body)
+        self.assertIn("`/verdict` to request approval", body)
+        self.assertNotIn("approval granted", body)
+
+    def test_finding_table_keeps_pipes_and_html_inside_the_notes_cell(self):
+        github = FakeGitHub()
+        claim = "Handle `a | b`, `Vec<Option<i32>>` and `&[u8]` before </details>."
+        publish(github, [finding("Blocker1", claim)])
+        main = github.issues[0]["body"]
+        self.assertIn(r"| Fix | Handle `a \| b`, `Vec<Option<i32>>` and `&[u8]` before \</details\>. |",
+                      main)
+        self.assertEqual(strip_review_body(main), "Changes a call.")
 
     def test_readable_headings_keep_compact_metadata_ids(self):
         for finding_id, heading in (("Blocker1", "Blocker 1"),

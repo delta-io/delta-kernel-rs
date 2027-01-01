@@ -87,32 +87,30 @@ pub(super) fn build_remove_action_projection(
     } else {
         col!("stats")
     };
-    build_remove_projection(
-        commit_timestamp,
-        data_change,
-        adaptive_metadata_enabled,
-        stats,
-        col!("deletionVector"),
-    )
-}
-
-/// Constructs a Remove with the supplied statistics and deletion vector for the original file.
-///
-/// Reads `path` and `size` from the scan row and partition values, tags, and row-tracking fields
-/// from `fileConstantValues`. When adaptive metadata is enabled, `deletionTimestamp` is null
-/// because cleanup uses tree reachability.
-pub(super) fn build_remove_projection(
-    commit_timestamp: i64,
-    data_change: bool,
-    adaptive_metadata_enabled: bool,
-    stats: Expression,
-    deletion_vector: Expression,
-) -> Expression {
+    // Adaptive metadata uses tree reachability for cleanup.
     let deletion_timestamp = if adaptive_metadata_enabled {
         null_lit(DataType::LONG)
     } else {
         lit(commit_timestamp)
     };
+    build_remove_projection(
+        deletion_timestamp,
+        lit(data_change),
+        stats,
+        col!("deletionVector"),
+    )
+}
+
+/// Projects a scan row into a Remove in schema order.
+///
+/// Callers supply the commit fields, statistics and deletion vector so pre-commit validation
+/// and commit assembly can share the mapping from `fileConstantValues`.
+pub(super) fn build_remove_projection(
+    deletion_timestamp: Expression,
+    data_change: Expression,
+    stats: Expression,
+    deletion_vector: Expression,
+) -> Expression {
     // The protocol also requires tags for extended metadata. Kernel matches Spark by checking
     // only size and partition values.
     let extended_file_metadata = Expression::from_pred(Predicate::and(
@@ -126,7 +124,7 @@ pub(super) fn build_remove_projection(
             .fields()
             .map(|field| match field.name().as_str() {
                 "deletionTimestamp" => deletion_timestamp.clone(),
-                "dataChange" => lit(data_change),
+                "dataChange" => data_change.clone(),
                 "extendedFileMetadata" => extended_file_metadata.clone(),
                 "deletionVector" => deletion_vector.clone(),
                 "stats" => stats.clone(),

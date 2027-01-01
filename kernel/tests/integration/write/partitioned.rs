@@ -24,7 +24,11 @@ use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use rstest::rstest;
-use test_utils::{get_column, read_scan, test_table_setup_mt, write_batch_to_table};
+use test_utils::rstest_reuse::apply;
+use test_utils::{
+    TransactionTestHelper, begin_transaction_with, get_column, load_and_begin_transaction_with,
+    read_scan, test_all_txn_modes, test_table_setup_mt, write_batch_to_table,
+};
 use url::Url;
 
 use crate::common::read_utils::read_parquet_file;
@@ -35,17 +39,19 @@ use crate::common::read_utils::read_parquet_file;
 
 /// Writes one row with a normal everyday value for every partition column type, reads it
 /// back, checkpoints, reloads from checkpoint, and verifies the values survive both paths.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::cm_none(ColumnMappingMode::None)]
 #[case::cm_name(ColumnMappingMode::Name)]
 #[case::cm_id(ColumnMappingMode::Id)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_write_partitioned_normal_values_roundtrip(
+    helper: impl TransactionTestHelper,
     #[case] cm_mode: ColumnMappingMode,
     #[values(true, false)] write_partition_values_parsed: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // ===== Step 1: Create table and write one row with normal partition values. =====
     let (_tmp_dir, table_path, snapshot, engine) = setup_and_write(
+        &helper,
         all_types_schema(),
         PARTITION_COLS,
         cm_mode,
@@ -133,7 +139,7 @@ async fn test_write_partitioned_normal_values_roundtrip(
 }
 
 /// Checks interval partition serialization and scanned values.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::year_month(
     DataType::INTERVAL_YEAR_MONTH,
     Scalar::interval_year_month(30, IntervalYearToMonthType::IntervalYearToMonth).unwrap(),
@@ -201,6 +207,7 @@ async fn test_write_partitioned_normal_values_roundtrip(
 )]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_write_partitioned_interval_roundtrip(
+    helper: impl TransactionTestHelper,
     #[case] interval: DataType,
     #[case] partition_value: Scalar,
     #[case] expected_partition_value: &str,
@@ -212,6 +219,7 @@ async fn test_write_partitioned_interval_roundtrip(
     cm_mode: ColumnMappingMode,
 ) {
     write_partitioned_interval_roundtrip(
+        &helper,
         interval,
         partition_value,
         expected_partition_value,
@@ -221,7 +229,8 @@ async fn test_write_partitioned_interval_roundtrip(
     .unwrap();
 }
 
-async fn write_partitioned_interval_roundtrip(
+async fn write_partitioned_interval_roundtrip<M: TransactionTestHelper>(
+    helper: &M,
     interval: DataType,
     partition_value: Scalar,
     expected_partition_value: &str,
@@ -232,14 +241,21 @@ async fn write_partitioned_interval_roundtrip(
         nullable "period": (interval),
     };
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
-    let snapshot =
-        create_interval_partitioned_table(&table_path, engine.as_ref(), schema, cm_mode, false)?;
+    let snapshot = create_interval_partitioned_table(
+        helper,
+        &table_path,
+        engine.as_ref(),
+        schema,
+        cm_mode,
+        false,
+    )?;
     let data_schema = schema! { nullable "value": INTEGER };
     let batch = RecordBatch::try_new(
         Arc::new((&data_schema).try_into_arrow()?),
         vec![Arc::new(Int32Array::from(vec![7]))],
     )?;
     let snapshot = write_batch_to_table(
+        helper,
         &snapshot,
         engine.as_ref(),
         batch,
@@ -271,7 +287,7 @@ async fn write_partitioned_interval_roundtrip(
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::year_month(
     DataType::INTERVAL_YEAR,
     Scalar::interval_year_month(24, IntervalYearToMonthType::IntervalMonth).unwrap()
@@ -282,6 +298,7 @@ async fn write_partitioned_interval_roundtrip(
 )]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_write_rejects_qualifier_mismatch(
+    helper: impl TransactionTestHelper,
     #[case] interval: DataType,
     #[case] partition_value: Scalar,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -291,6 +308,7 @@ async fn test_write_rejects_qualifier_mismatch(
     };
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let snapshot = create_interval_partitioned_table(
+        &helper,
         &table_path,
         engine.as_ref(),
         schema,
@@ -303,6 +321,7 @@ async fn test_write_rejects_qualifier_mismatch(
         vec![Arc::new(Int32Array::from(vec![7]))],
     )?;
     let error = write_batch_to_table(
+        &helper,
         &snapshot,
         engine.as_ref(),
         batch,
@@ -322,7 +341,7 @@ async fn test_write_rejects_qualifier_mismatch(
 }
 
 /// Checks partitionValues spelling before validating materialized Parquet columns and scans.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::year_month(
     DataType::INTERVAL_YEAR_MONTH,
     Scalar::interval_year_month(30, IntervalYearToMonthType::IntervalYearToMonth).unwrap(),
@@ -400,6 +419,7 @@ async fn test_write_rejects_qualifier_mismatch(
 )]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_materialized_partitioned_interval_roundtrip(
+    helper: impl TransactionTestHelper,
     #[case] interval: DataType,
     #[case] partition_value: Scalar,
     #[case] expected_partition_value: &str,
@@ -411,6 +431,7 @@ async fn test_materialized_partitioned_interval_roundtrip(
     cm_mode: ColumnMappingMode,
 ) {
     materialized_partitioned_interval_roundtrip(
+        &helper,
         interval,
         partition_value,
         expected_partition_value,
@@ -420,7 +441,8 @@ async fn test_materialized_partitioned_interval_roundtrip(
     .unwrap();
 }
 
-async fn materialized_partitioned_interval_roundtrip(
+async fn materialized_partitioned_interval_roundtrip<M: TransactionTestHelper>(
+    helper: &M,
     interval: DataType,
     partition_value: Scalar,
     expected_partition_value: &str,
@@ -432,8 +454,14 @@ async fn materialized_partitioned_interval_roundtrip(
     };
 
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
-    let snapshot =
-        create_interval_partitioned_table(&table_path, engine.as_ref(), schema, cm_mode, true)?;
+    let snapshot = create_interval_partitioned_table(
+        helper,
+        &table_path,
+        engine.as_ref(),
+        schema,
+        cm_mode,
+        true,
+    )?;
 
     let data_schema = schema! { nullable "value": INTEGER };
     let batch = RecordBatch::try_new(
@@ -441,6 +469,7 @@ async fn materialized_partitioned_interval_roundtrip(
         vec![Arc::new(Int32Array::from(vec![7]))],
     )?;
     let snapshot = write_batch_to_table(
+        helper,
         &snapshot,
         engine.as_ref(),
         batch,
@@ -503,17 +532,19 @@ async fn materialized_partitioned_interval_roundtrip(
 
 /// Writes one row with all null partition values, reads it back, checkpoints, reloads
 /// from checkpoint, and verifies every partition column is null in both reads.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::cm_none(ColumnMappingMode::None)]
 #[case::cm_name(ColumnMappingMode::Name)]
 #[case::cm_id(ColumnMappingMode::Id)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_write_partitioned_null_values_roundtrip(
+    helper: impl TransactionTestHelper,
     #[case] cm_mode: ColumnMappingMode,
     #[values(true, false)] write_partition_values_parsed: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // ===== Step 1: Create table and write one row with all-null partition values. =====
     let (_tmp_dir, table_path, snapshot, engine) = setup_and_write(
+        &helper,
         all_types_schema(),
         PARTITION_COLS,
         cm_mode,
@@ -577,7 +608,7 @@ macro_rules! platform_path {
 /// string `a<char>b`, so `add.path` must start with `p=a<encoded>b/` (the encoded partition
 /// directory plus its trailing separator) and end in `.parquet`. The `partitionValues` map
 /// should carry the raw value unchanged.
-#[rstest]
+#[apply(test_all_txn_modes)]
 // === Chars in both Hive and URI sets: Hive `%XX` -> URI `%25XX` (double-encoded) ===
 #[case::percent("a%b", "p=a%2525b/")]
 #[case::quote("a\"b", "p=a%2522b/")]
@@ -611,6 +642,7 @@ macro_rules! platform_path {
 #[case::del("a\x7Fb", "p=a%257Fb/")]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_write_partitioned_path_encodes_special_chars(
+    helper: impl TransactionTestHelper,
     #[case] value: &str,
     #[case] expected_path_prefix: &str,
     #[values(
@@ -626,6 +658,7 @@ async fn test_write_partitioned_path_encodes_special_chars(
         nullable "p": STRING,
     };
     let (_tmp_dir, table_path, snapshot, engine) = setup_and_write(
+        &helper,
         schema,
         &["p"],
         cm_mode,
@@ -967,13 +1000,15 @@ fn cm_mode_str(mode: ColumnMappingMode) -> &'static str {
     }
 }
 
-fn create_interval_partitioned_table(
+fn create_interval_partitioned_table<M: TransactionTestHelper>(
+    helper: &M,
     table_path: &str,
     engine: &dyn delta_kernel::Engine,
     schema: Arc<StructType>,
     cm_mode: ColumnMappingMode,
     materialize_partition_columns: bool,
 ) -> Result<Arc<Snapshot>, Box<dyn std::error::Error>> {
+    let state = helper.new_state(None);
     let mut properties = vec![];
     if materialize_partition_columns {
         properties.push(("delta.feature.materializePartitionColumns", "supported"));
@@ -981,16 +1016,20 @@ fn create_interval_partitioned_table(
     if cm_mode != ColumnMappingMode::None {
         properties.push(("delta.columnMapping.mode", cm_mode_str(cm_mode)));
     }
-    let snapshot = create_table(table_path, schema, "test/1.0", true)
-        .with_data_layout(DataLayout::partitioned(["period"]))
-        .with_table_properties(properties)
-        .build(engine)?
-        .commit(engine, &FileSystemCommitter)?
+    let txn = helper.build_txn(
+        create_table(table_path, schema, "test/1.0", true)
+            .with_data_layout(DataLayout::partitioned(["period"]))
+            .with_table_properties(properties),
+        engine,
+    )?;
+    let snapshot = helper
+        .commit(txn, engine, &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
     Ok(snapshot)
 }
 
-fn create_partitioned_table(
+fn create_partitioned_table<M: TransactionTestHelper>(
+    helper: &M,
     table_path: &str,
     engine: &dyn delta_kernel::Engine,
     schema: Arc<StructType>,
@@ -998,6 +1037,7 @@ fn create_partitioned_table(
     cm_mode: ColumnMappingMode,
     write_partition_values_parsed: bool,
 ) -> Result<Arc<Snapshot>, Box<dyn std::error::Error>> {
+    let state = helper.new_state(None);
     let mut builder = create_table(table_path, schema, "test/1.0", true)
         .with_data_layout(DataLayout::partitioned(partition_cols))
         .with_table_properties([(
@@ -1010,9 +1050,8 @@ fn create_partitioned_table(
         builder =
             builder.with_table_properties([("delta.columnMapping.mode", cm_mode_str(cm_mode))]);
     }
-    let _ = builder
-        .build(engine)?
-        .commit(engine, &FileSystemCommitter)?;
+    let txn = helper.build_txn(builder, engine)?;
+    let _ = helper.commit(txn, engine, &FileSystemCommitter, &state)?;
     Ok(Snapshot::builder_for(table_path).build(engine)?)
 }
 
@@ -1067,7 +1106,8 @@ fn decimal_array(value: i128, precision: u8, scale: i8) -> ArrayRef {
 /// Creates a partitioned table, writes one batch, and returns the post-commit snapshot.
 /// Callers can subsequently use [`read_single_add`] with the returned `table_path` to
 /// inspect the commit log.
-async fn setup_and_write(
+async fn setup_and_write<M: TransactionTestHelper>(
+    helper: &M,
     schema: Arc<StructType>,
     partition_cols: &[&str],
     cm_mode: ColumnMappingMode,
@@ -1094,6 +1134,7 @@ async fn setup_and_write(
     let kernel_data_schema = StructType::try_new(data_fields)?;
     let arrow_data_schema: Arc<ArrowSchema> = Arc::new((&kernel_data_schema).try_into_arrow()?);
     let snapshot = create_partitioned_table(
+        helper,
         &table_path,
         engine.as_ref(),
         schema,
@@ -1104,7 +1145,7 @@ async fn setup_and_write(
 
     let batch = RecordBatch::try_new(arrow_data_schema, data_columns)?;
     let snapshot =
-        write_batch_to_table(&snapshot, engine.as_ref(), batch, partition_values).await?;
+        write_batch_to_table(helper, &snapshot, engine.as_ref(), batch, partition_values).await?;
 
     Ok((
         tmp_dir,
@@ -1186,9 +1227,12 @@ fn read_single_add(
 /// stats must be omitted from the Add action because the value is already in
 /// `partitionValues`. Verifies that contract end-to-end through the kernel `create_table`
 /// builder.
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_materialized_partition_columns_excluded_from_stats()
--> Result<(), Box<dyn std::error::Error>> {
+async fn test_materialized_partition_columns_excluded_from_stats(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let state = helper.new_state(None);
     let _ = tracing_subscriber::fmt::try_init();
 
     let partition_col = "partition";
@@ -1198,13 +1242,16 @@ async fn test_materialized_partition_columns_excluded_from_stats()
     };
 
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
-    let _ = create_table(&table_path, table_schema.clone(), "test/1.0", true)
-        .with_data_layout(DataLayout::partitioned([partition_col]))
-        .with_table_properties([("delta.feature.materializePartitionColumns", "supported")])
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?;
+    let txn = helper.build_txn(
+        create_table(&table_path, table_schema.clone(), "test/1.0", true)
+            .with_data_layout(DataLayout::partitioned([partition_col]))
+            .with_table_properties([("delta.feature.materializePartitionColumns", "supported")]),
+        engine.as_ref(),
+    )?;
+    let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
-    let mut txn = test_utils::load_and_begin_transaction_with(
+    let mut txn = load_and_begin_transaction_with(
+        &helper,
         &table_path,
         engine.as_ref(),
         UpdateTableOperation::Write,
@@ -1231,9 +1278,10 @@ async fn test_materialized_partition_columns_excluded_from_stats()
         )]))
         .build()?;
     let result = engine.write_parquet(&data, &write_context).await?;
-    txn.stage_file_additions(result);
+    helper.stage_file_additions(&mut txn, result, &state)?;
     assert!(
-        txn.commit(engine.as_ref(), &FileSystemCommitter)?
+        helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
             .is_committed()
     );
 
@@ -1267,14 +1315,16 @@ async fn test_materialized_partition_columns_excluded_from_stats()
 
 /// End-to-end happy path for `materializePartitionColumns`: Writes two batches
 /// and read & verify both the raw parquet and the scanned result.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::cm_none(ColumnMappingMode::None)]
 #[case::cm_name(ColumnMappingMode::Name)]
 #[case::cm_id(ColumnMappingMode::Id)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_materialize_partition_columns_e2e(
+    helper: impl TransactionTestHelper,
     #[case] cm_mode: ColumnMappingMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let state = helper.new_state(None);
     let cm = cm_mode_str(cm_mode);
     // Partition columns p1, p2 sit in the middle of the data columns.
     let table_schema = schema_ref! {
@@ -1285,14 +1335,16 @@ async fn test_materialize_partition_columns_e2e(
     };
 
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
-    let _ = create_table(&table_path, table_schema, "test/1.0", true)
-        .with_data_layout(DataLayout::partitioned(["p1", "p2"]))
-        .with_table_properties([
-            ("delta.feature.materializePartitionColumns", "supported"),
-            ("delta.columnMapping.mode", cm),
-        ])
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?;
+    let txn = helper.build_txn(
+        create_table(&table_path, table_schema, "test/1.0", true)
+            .with_data_layout(DataLayout::partitioned(["p1", "p2"]))
+            .with_table_properties([
+                ("delta.feature.materializePartitionColumns", "supported"),
+                ("delta.columnMapping.mode", cm),
+            ]),
+        engine.as_ref(),
+    )?;
+    let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
 
     // Data schema excludes partition columns.
@@ -1320,9 +1372,10 @@ async fn test_materialize_partition_columns_e2e(
     };
 
     // A single commit writing two distinct partitions.
-    let mut txn = snapshot
-        .update_table(UpdateTableOperation::Write, "default engine", true)
-        .build(engine.as_ref())?;
+    let mut txn = helper.build_txn(
+        snapshot.update_table(UpdateTableOperation::Write, "default engine", true),
+        engine.as_ref(),
+    )?;
     let write_state = txn.write_state()?;
     for (d1, d2, p1, p2) in [
         (vec![1, 2, 3], vec![10, 20, 30], "x", 5),
@@ -1335,10 +1388,10 @@ async fn test_materialize_partition_columns_e2e(
         let add = engine
             .write_parquet(&ArrowEngineData::new(make_batch(d1, d2)), &wc)
             .await?;
-        txn.stage_file_additions(add);
+        helper.stage_file_additions(&mut txn, add, &state)?;
     }
-    let snapshot = txn
-        .commit(engine.as_ref(), &FileSystemCommitter)?
+    let snapshot = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
 
     // ===== Verify the materialized partition columns from parquet =====
@@ -1398,15 +1451,20 @@ async fn test_materialize_partition_columns_e2e(
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_materialize_all_primitive_partition_types() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn test_materialize_all_primitive_partition_types(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let state = helper.new_state(None);
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
-    let _ = create_table(&table_path, all_types_schema(), "test/1.0", true)
-        .with_data_layout(DataLayout::partitioned(PARTITION_COLS.iter().copied()))
-        .with_table_properties([("delta.feature.materializePartitionColumns", "supported")])
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?;
+    let txn = helper.build_txn(
+        create_table(&table_path, all_types_schema(), "test/1.0", true)
+            .with_data_layout(DataLayout::partitioned(PARTITION_COLS.iter().copied()))
+            .with_table_properties([("delta.feature.materializePartitionColumns", "supported")]),
+        engine.as_ref(),
+    )?;
+    let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
 
     // Data schema excludes partition columns.
@@ -1416,6 +1474,7 @@ async fn test_materialize_all_primitive_partition_types() -> Result<(), Box<dyn 
         vec![normal_arrow_columns()[0].clone()],
     )?;
     let snapshot = write_batch_to_table(
+        &helper,
         &snapshot,
         engine.as_ref(),
         batch,
@@ -1441,9 +1500,10 @@ async fn test_materialize_all_primitive_partition_types() -> Result<(), Box<dyn 
 
 /// Including a partition column in the input data violates the write contract and errors, whether
 /// or not the table materializes partition columns.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_input_data_with_partition_column_errors(
+    helper: impl TransactionTestHelper,
     #[values(true, false)] materialized: bool,
     #[values(
         ColumnMappingMode::None,
@@ -1452,6 +1512,7 @@ async fn test_input_data_with_partition_column_errors(
     )]
     cm_mode: ColumnMappingMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let state = helper.new_state(None);
     let cm = cm_mode_str(cm_mode);
     let partition_col = "partition";
     let table_schema = schema_ref! {
@@ -1464,13 +1525,16 @@ async fn test_input_data_with_partition_column_errors(
     if materialized {
         properties.push(("delta.feature.materializePartitionColumns", "supported"));
     }
-    let _ = create_table(&table_path, table_schema.clone(), "test/1.0", true)
-        .with_data_layout(DataLayout::partitioned([partition_col]))
-        .with_table_properties(properties)
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?;
+    let txn = helper.build_txn(
+        create_table(&table_path, table_schema.clone(), "test/1.0", true)
+            .with_data_layout(DataLayout::partitioned([partition_col]))
+            .with_table_properties(properties),
+        engine.as_ref(),
+    )?;
+    let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
-    let txn = test_utils::load_and_begin_transaction_with(
+    let txn = load_and_begin_transaction_with(
+        &helper,
         &table_path,
         engine.as_ref(),
         UpdateTableOperation::Write,
@@ -1540,9 +1604,10 @@ async fn test_input_data_with_partition_column_errors(
 /// - `Scalar::String("")`   -- empty string, which the Delta protocol treats as JSON null in
 ///   `partitionValues`. It must be rejected for the same reason as `Scalar::Null` -- otherwise it
 ///   would slip past the nullability check and land a null value in a NOT NULL column.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_partition_null_validation(
+    helper: impl TransactionTestHelper,
     #[values(false, true)] materialized: bool,
     #[values(
         ColumnMappingMode::None,
@@ -1557,6 +1622,7 @@ async fn test_partition_null_validation(
     )]
     case: (Scalar, Option<&'static str>),
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let state = helper.new_state(None);
     let _ = tracing_subscriber::fmt::try_init();
     let (value, expected_err) = case;
 
@@ -1571,14 +1637,17 @@ async fn test_partition_null_validation(
     if materialized {
         properties.push(("delta.feature.materializePartitionColumns", "supported"));
     }
-    let _ = create_table(&table_path, schema, "test/1.0", true)
-        .with_data_layout(DataLayout::partitioned(["p"]))
-        .with_table_properties(properties)
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?;
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "test/1.0", true)
+            .with_data_layout(DataLayout::partitioned(["p"]))
+            .with_table_properties(properties),
+        engine.as_ref(),
+    )?;
+    let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
 
-    let txn = test_utils::begin_transaction_with(
+    let txn = begin_transaction_with(
+        &helper,
         snapshot,
         engine.as_ref(),
         UpdateTableOperation::Write,
@@ -1617,9 +1686,10 @@ async fn test_partition_null_validation(
 /// Verifies mixed-nullability partition schemas enforce each partition column's own contract:
 /// null-equivalent values are accepted for nullable partition columns and rejected for NOT NULL
 /// partition columns.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_partition_null_validation_mixed_nullability(
+    helper: impl TransactionTestHelper,
     #[values(
         ColumnMappingMode::None,
         ColumnMappingMode::Name,
@@ -1637,6 +1707,7 @@ async fn test_partition_null_validation_mixed_nullability(
 
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let snapshot = create_partitioned_table(
+        &helper,
         &table_path,
         engine.as_ref(),
         schema,
@@ -1645,7 +1716,8 @@ async fn test_partition_null_validation_mixed_nullability(
         false, // write_partition_values_parsed; unused, no checkpoint in this test
     )?;
 
-    let txn = test_utils::begin_transaction_with(
+    let txn = begin_transaction_with(
+        &helper,
         snapshot,
         engine.as_ref(),
         UpdateTableOperation::Write,

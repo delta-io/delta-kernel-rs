@@ -92,12 +92,10 @@
 //! ## Warning
 //! Multi-part (V1) checkpoints are DEPRECATED and UNSAFE.
 //!
-//! ## Note
-//! We currently do not plan to support UUID-named V2 checkpoints, since S3's put-if-absent
-//! semantics remove the need for UUIDs to ensure uniqueness. Supporting only classic-named
-//! checkpoints avoids added complexity, such as coordinating naming decisions between kernel and
-//! engine, and handling coexistence with legacy V1 checkpoints. If a compelling use case arises
-//! in the future, we can revisit this decision.
+//! ## Checkpoint naming
+//!
+//! Kernel writes classic checkpoint filenames. Only UUID-named roots can embed sidecar
+//! references and non-file actions in `_last_checkpoint` for both Kernel and Delta Spark.
 //!
 //! [`CheckpointMetadata`]: crate::actions::CheckpointMetadata
 //! [`FileMeta`]: crate::FileMeta
@@ -122,14 +120,14 @@ use crate::action_reconciliation::{
 use crate::actions::{
     ADD_FIELD, CHECKPOINT_METADATA_FIELD, CHECKPOINT_METADATA_NAME, CheckpointMetadata,
     DOMAIN_METADATA_FIELD, METADATA_FIELD, PROTOCOL_FIELD, REMOVE_FIELD, SET_TRANSACTION_FIELD,
-    SIDECAR_FIELD,
+    SIDECAR_FIELD, SIDECAR_FILE_SCHEMA_TAG,
 };
 use crate::engine_data::FilteredEngineData;
 use crate::expressions::Scalar;
-use crate::last_checkpoint_hint::LastCheckpointHint;
+use crate::last_checkpoint_hint::{LastCheckpointHint, LastCheckpointV2};
 use crate::log_replay::HasSelectionVector;
 use crate::path::{self, ParsedLogPath};
-use crate::schema::{SchemaRef, StructField, lazy_schema_ref};
+use crate::schema::{SchemaRef, StructField, StructType, lazy_schema_ref};
 use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
@@ -207,6 +205,23 @@ impl LastCheckpointHintStats {
         size_in_bytes: u64,
         num_sidecars: u64,
     ) -> KernelResult<Self> {
+        Self::from_reconciliation_state_with_checkpoint_metadata(
+            state,
+            size_in_bytes,
+            num_sidecars,
+            0, /* num_checkpoint_metadata_actions */
+        )
+    }
+
+    /// For V2 checkpoints with sidecars, the writer adds one `checkpointMetadata` row to the
+    /// checkpoint root after reconciliation. For inline V2 checkpoints, the reconciliation
+    /// iterator already counts that row.
+    fn from_reconciliation_state_with_checkpoint_metadata(
+        state: ActionReconciliationIteratorState,
+        size_in_bytes: u64,
+        num_sidecars: u64,
+        num_checkpoint_metadata_actions: i64,
+    ) -> KernelResult<Self> {
         if !state.is_exhausted() {
             return Err(KernelError::checkpoint_write(
                 "Cannot build LastCheckpointHintStats: the reconciliation iterator must be fully \
@@ -216,16 +231,18 @@ impl LastCheckpointHintStats {
         let size_in_bytes = i64::try_from(size_in_bytes).map_err(|e| {
             KernelError::checkpoint_write(format!("size_in_bytes {size_in_bytes} exceeds i64: {e}"))
         })?;
-        let num_sidecars_i64 = i64::try_from(num_sidecars).map_err(|e| {
+        let num_sidecars = i64::try_from(num_sidecars).map_err(|e| {
             KernelError::checkpoint_write(format!("num_sidecars {num_sidecars} exceeds i64: {e}"))
         })?;
-        let num_actions = state
-            .actions_count()
-            .checked_add(num_sidecars_i64)
+        let reconciled = state.actions_count();
+        let num_actions = reconciled
+            .checked_add(num_sidecars)
+            .and_then(|count| count.checked_add(num_checkpoint_metadata_actions))
             .ok_or_else(|| {
                 KernelError::checkpoint_write(format!(
-                    "checkpoint action count overflowed i64: {} + {num_sidecars}",
-                    state.actions_count()
+                    "checkpoint action count overflowed i64: reconciled={reconciled}, \
+                     num_sidecars={num_sidecars}, \
+                     checkpointMetadata={num_checkpoint_metadata_actions}"
                 ))
             })?;
         Ok(Self {
@@ -242,6 +259,8 @@ pub(crate) struct WrittenCheckpointInfo {
     pub(crate) file_meta: FileMeta,
     /// Stats for the `_last_checkpoint` hint.
     pub(crate) last_checkpoint_stats: LastCheckpointHintStats,
+    /// Root metadata and embedded actions for UUID-named V2 checkpoints with sidecars.
+    pub(crate) v2_checkpoint: Option<LastCheckpointV2>,
     /// Retained Remove actions selected by reconciliation.
     pub(crate) num_remove_files: u64,
     /// Actual sidecar files written, excluding the main checkpoint file.
@@ -469,19 +488,212 @@ impl CheckpointWriter {
             .map(|(data, _)| data)
     }
 
-    /// Prepares checkpoint data and its output schema using the same replay for collation sampling.
+    /// Finalizes checkpoint creation by saving metadata about the checkpoint.
+    ///
+    /// # Important
+    /// This method **must** be called only after:
+    /// 1. The checkpoint data iterator has been fully exhausted
+    /// 2. All data has been successfully written to object storage
+    ///
+    /// # Parameters
+    /// - `engine`: Implementation of [`Engine`] APIs.
+    /// - `last_checkpoint_stats`: The [`LastCheckpointHintStats`] containing fields needed to write
+    ///   the `_last_checkpoint` file.
+    ///
+    /// # Returns: `Ok` if the checkpoint was successfully finalized
+    pub fn finalize(
+        self,
+        engine: &dyn Engine,
+        last_checkpoint_stats: &LastCheckpointHintStats,
+    ) -> KernelResult<()> {
+        self.write_last_checkpoint(engine, last_checkpoint_stats, None /* v2_checkpoint */)
+    }
+
+    /// Publishes the hint unless the snapshot already observed a newer checkpoint.
+    pub(crate) fn write_last_checkpoint(
+        self,
+        engine: &dyn Engine,
+        last_checkpoint_stats: &LastCheckpointHintStats,
+        v2_checkpoint: Option<LastCheckpointV2>,
+    ) -> KernelResult<()> {
+        // Skip writing `_last_checkpoint` if the existing hint already points to a newer
+        // checkpoint, to avoid regressing the hint.
+        let checkpoint_version = self.snapshot.version();
+        if let Some(hint_version) = self.snapshot.log_segment().last_checkpoint_version()
+            && hint_version > checkpoint_version
+        {
+            info!(
+                hint_version,
+                checkpoint_version,
+                "Skipping _last_checkpoint write: existing hint is newer than checkpoint"
+            );
+            return Ok(());
+        }
+
+        let last_checkpoint_path = LastCheckpointHint::path(&self.snapshot.log_segment().log_root)?;
+        // LAST_CHECKPOINT_SCHEMA describes the flat hint used for classic roots.
+        if let Some(v2_checkpoint) = v2_checkpoint {
+            let last_checkpoint_hint = LastCheckpointHint::from_parts(
+                checkpoint_version,
+                last_checkpoint_stats.num_actions,
+                None, /* parts */
+                Some(last_checkpoint_stats.size_in_bytes),
+                Some(last_checkpoint_stats.num_of_add_files),
+                None, /* checkpoint_schema */
+                None, /* checksum */
+                None, /* tags */
+                Some(v2_checkpoint),
+            )?;
+            let serialized_hint = serde_json::to_vec(&last_checkpoint_hint).map_err(|error| {
+                KernelError::checkpoint_write(format!(
+                    "Failed to serialize _last_checkpoint: {error}"
+                ))
+            })?;
+            engine.storage_handler().put(
+                &last_checkpoint_path,
+                serialized_hint.into(),
+                true, /* overwrite */
+            )?;
+        } else {
+            let last_checkpoint_data = create_last_checkpoint_data(
+                engine,
+                self.version,
+                last_checkpoint_stats.num_actions,
+                last_checkpoint_stats.num_of_add_files,
+                last_checkpoint_stats.size_in_bytes,
+            )?;
+            let last_checkpoint_batch =
+                FilteredEngineData::with_all_rows_selected(last_checkpoint_data);
+            engine.json_handler().write_json_file(
+                &last_checkpoint_path,
+                Box::new(std::iter::once(Ok(last_checkpoint_batch))),
+                true, /* overwrite */
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_v2_checkpoint_with_sidecars(
+        &self,
+        engine: &dyn Engine,
+        file_actions_per_sidecar_hint: usize,
+        metrics: CheckpointMetrics,
+    ) -> KernelResult<WrittenCheckpointInfo> {
+        // TODO(#4736): Support opt-in UUID Parquet roots so connectors can get sidecar
+        // statistics from _last_checkpoint without opening the checkpoint root.
+        let checkpoint_root_path = ParsedLogPath::new_classic_parquet_checkpoint(
+            self.snapshot.table_root(),
+            self.snapshot.version(),
+        )?;
+        self.write_sidecar_checkpoint_at(
+            engine,
+            file_actions_per_sidecar_hint,
+            metrics,
+            checkpoint_root_path,
+        )
+    }
+
+    fn write_sidecar_checkpoint_at(
+        &self,
+        engine: &dyn Engine,
+        file_actions_per_sidecar_hint: usize,
+        metrics: CheckpointMetrics,
+        checkpoint_root_path: ParsedLogPath<Url>,
+    ) -> KernelResult<WrittenCheckpointInfo> {
+        let (data_iter, output_schema) = self.sidecar_checkpoint_data(engine, metrics.clone())?;
+        let root_parts = self.write_sidecars(
+            engine,
+            file_actions_per_sidecar_hint,
+            data_iter,
+            output_schema.clone(),
+            &metrics,
+        )?;
+        self.write_checkpoint_root(
+            engine,
+            output_schema,
+            root_parts,
+            &metrics,
+            checkpoint_root_path,
+        )
+    }
+
+    /// Writes a checkpoint without sidecars, will automatically choose V1 or V2
+    /// based on the table features.
+    pub(crate) fn write_checkpoint_without_sidecars(
+        &self,
+        engine: &dyn Engine,
+        metrics: CheckpointMetrics,
+    ) -> KernelResult<WrittenCheckpointInfo> {
+        let checkpoint_path = self.checkpoint_path()?;
+        let (data_iter, _) = self.checkpoint_data_with_schema(engine, metrics.clone())?;
+        let state = data_iter.state();
+        let preparation_metrics = metrics.clone();
+        let lazy_data = data_iter.map(move |r| {
+            r.and_then(|f| {
+                let _timer = preparation_metrics.start(CheckpointPhase::OutputPreparation);
+                f.apply_selection_vector()
+            })
+        });
+        let main_size = metrics.write_parquet_file(
+            engine.parquet_handler().as_ref(),
+            checkpoint_path.clone(),
+            Box::new(lazy_data),
+            false,
+        )?;
+
+        let file_meta = verify_written_file(engine, &checkpoint_path, main_size, &metrics)?;
+        build_written_checkpoint_info(
+            file_meta, state, 0, /* sidecar_sizes_sum */
+            0, /* num_sidecars */
+            0, /* num_checkpoint_metadata_actions */
+        )
+    }
+
+    /// Returns the reconciled action stream and its output schema. For V2 checkpoints, the
+    /// stream ends with a `checkpointMetadata` action.
     fn checkpoint_data_with_schema(
         &self,
         engine: &dyn Engine,
         metrics: CheckpointMetrics,
     ) -> KernelResult<(ActionReconciliationIterator, SchemaRef)> {
+        let (actions, output_schema) = self.reconcile_checkpoint_actions(engine, metrics)?;
+        let checkpoint_metadata = self.schema_context.is_v2.then(|| {
+            let metadata = CheckpointMetadata::new(self.version, /* tags */ None);
+            Self::create_checkpoint_metadata_batch(engine, &output_schema, metadata)
+        });
+
+        Ok((
+            ActionReconciliationIterator::new(Box::new(actions.chain(checkpoint_metadata))),
+            output_schema,
+        ))
+    }
+
+    /// The sidecar stream excludes checkpointMetadata because the root writer needs the final
+    /// sidecar sizes before it can create that row.
+    fn sidecar_checkpoint_data(
+        &self,
+        engine: &dyn Engine,
+        metrics: CheckpointMetrics,
+    ) -> KernelResult<(ActionReconciliationIterator, SchemaRef)> {
+        let (actions, schema) = self.reconcile_checkpoint_actions(engine, metrics)?;
+        Ok((ActionReconciliationIterator::new(Box::new(actions)), schema))
+    }
+
+    /// Filters out superseded and expired actions across batches and transforms the remaining
+    /// actions to match the checkpoint output schema.
+    fn reconcile_checkpoint_actions(
+        &self,
+        engine: &dyn Engine,
+        metrics: CheckpointMetrics,
+    ) -> KernelResult<(
+        impl KernelResultIterator<ActionReconciliationBatch> + use<>,
+        SchemaRef,
+    )> {
         let actions = self.snapshot.log_segment().read_actions_for_checkpoint(
             engine,
             self.read_schema.clone(),
             metrics.clone(),
         )?;
-
-        // Process actions through reconciliation
         let mut processor = ActionReconciliationProcessor::new(
             self.deleted_file_retention_timestamp()?,
             self.get_transaction_expiration_timestamp()?,
@@ -538,95 +750,27 @@ impl CheckpointWriter {
             })
         });
 
-        // For V2 checkpoints, chain the checkpoint metadata batch after the transformed
-        // action stream. The metadata batch is created with the output schema directly,
-        // bypassing the stats transform (it has no add actions to transform).
-        let checkpoint_metadata = self
-            .schema_context
-            .is_v2
-            .then(|| self.create_checkpoint_metadata_batch(engine, &output_schema));
-
-        Ok((
-            ActionReconciliationIterator::new(Box::new(transformed.chain(checkpoint_metadata))),
-            output_schema,
-        ))
+        Ok((transformed, output_schema))
     }
 
-    /// Finalizes checkpoint creation by saving metadata about the checkpoint.
-    ///
-    /// # Important
-    /// This method **must** be called only after:
-    /// 1. The checkpoint data iterator has been fully exhausted
-    /// 2. All data has been successfully written to object storage
-    ///
-    /// # Parameters
-    /// - `engine`: Implementation of [`Engine`] APIs.
-    /// - `last_checkpoint_stats`: The [`LastCheckpointHintStats`] containing fields needed to write
-    ///   the `_last_checkpoint` file.
-    ///
-    /// # Returns: `Ok` if the checkpoint was successfully finalized
-    // Internally, this method:
-    // 1. Creates the `_last_checkpoint` data with `create_last_checkpoint_data`
-    // 2. Writes the `_last_checkpoint` data to the `_last_checkpoint` file in the delta log
-    pub fn finalize(
-        self,
-        engine: &dyn Engine,
-        last_checkpoint_stats: &LastCheckpointHintStats,
-    ) -> KernelResult<()> {
-        // Skip writing `_last_checkpoint` if the existing hint already points to a newer
-        // checkpoint, to avoid regressing the hint.
-        let checkpoint_version = self.snapshot.version();
-        if let Some(hint_version) = self.snapshot.log_segment().last_checkpoint_version()
-            && hint_version > checkpoint_version
-        {
-            info!(
-                hint_version,
-                checkpoint_version,
-                "Skipping _last_checkpoint write: existing hint is newer than checkpoint"
-            );
-            return Ok(());
-        }
-
-        let data = create_last_checkpoint_data(
-            engine,
-            self.version,
-            last_checkpoint_stats.num_actions,
-            last_checkpoint_stats.num_of_add_files,
-            last_checkpoint_stats.size_in_bytes,
-        );
-
-        let last_checkpoint_path = LastCheckpointHint::path(&self.snapshot.log_segment().log_root)?;
-
-        // Write the `_last_checkpoint` file to `table/_delta_log/_last_checkpoint`
-        let filtered_data = FilteredEngineData::with_all_rows_selected(data?);
-        engine.json_handler().write_json_file(
-            &last_checkpoint_path,
-            Box::new(std::iter::once(Ok(filtered_data))),
-            true,
-        )?;
-
-        Ok(())
-    }
-
-    pub(crate) fn write_v2_checkpoint_with_sidecars(
+    /// Writes Adds and Removes to sidecars and buffers non-file actions for the checkpoint root.
+    fn write_sidecars(
         &self,
         engine: &dyn Engine,
         file_actions_per_sidecar_hint: usize,
-        metrics: CheckpointMetrics,
-    ) -> KernelResult<WrittenCheckpointInfo> {
-        let (data_iter, output_schema) =
-            self.checkpoint_data_with_schema(engine, metrics.clone())?;
+        data_iter: ActionReconciliationIterator,
+        output_schema: SchemaRef,
+        metrics: &CheckpointMetrics,
+    ) -> KernelResult<CheckpointRootParts> {
         let iter_state = data_iter.state();
-
         let splitter = SidecarSplitter::new_mut_shared(
             data_iter,
             engine.evaluation_handler().as_ref(),
-            output_schema.clone(),
+            output_schema,
             metrics.clone(),
         )?;
 
-        // Write sidecar files
-        let mut sidecar_metas: Vec<(String, FileMeta)> = Vec::new();
+        let mut sidecar_metadata = Vec::new();
         loop {
             if let Some(entry) = write_single_sidecar(
                 engine,
@@ -634,9 +778,9 @@ impl CheckpointWriter {
                 file_actions_per_sidecar_hint,
                 self.snapshot.table_root(),
                 self.snapshot.version(),
-                &metrics,
+                metrics,
             )? {
-                sidecar_metas.push(entry);
+                sidecar_metadata.push(entry);
             }
             let is_exhausted = splitter
                 .lock()
@@ -649,118 +793,114 @@ impl CheckpointWriter {
             }
         }
 
-        // Collect non-file action batches(e.g., `protocol`, `metaData`, `txn`, etc.)
-        let non_file_batches = Arc::into_inner(splitter)
+        let splitter = Arc::into_inner(splitter)
             .ok_or_else(|| {
                 KernelError::internal_error("sidecar splitter Arc should have no other references")
             })?
             .into_inner()
             .map_err(|e| {
                 KernelError::internal_error(format!("sidecar splitter lock poisoned: {e}"))
-            })?
-            .into_non_file_batches();
+            })?;
+        let (sidecar_file_schema, non_file_action_batches) = splitter.into_parts();
+        Ok(CheckpointRootParts {
+            sidecar_file_schema,
+            sidecar_metadata,
+            non_file_action_batches,
+            iter_state,
+        })
+    }
 
-        // Create sidecar action rows for the main checkpoint file. Each row populates only
-        // the `sidecar` column, e.g. `sidecar: { path: "<sidecar_filename>.parquet", sizeInBytes:
-        // <size>, modificationTime: <time>, tags: null }`, with all other action columns
-        // left null.
-        let sidecar_batch = create_sidecar_action_batch(engine, &output_schema, &sidecar_metas)?;
+    /// Writes the checkpoint root with the buffered non-file actions and one reference per sidecar.
+    fn write_checkpoint_root(
+        &self,
+        engine: &dyn Engine,
+        output_schema: SchemaRef,
+        root_parts: CheckpointRootParts,
+        metrics: &CheckpointMetrics,
+        checkpoint_root_path: ParsedLogPath<Url>,
+    ) -> KernelResult<WrittenCheckpointInfo> {
+        let CheckpointRootParts {
+            sidecar_metadata,
+            mut non_file_action_batches,
+            sidecar_file_schema,
+            iter_state,
+        } = root_parts;
+        let sidecar_sizes_sum = sidecar_metadata
+            .iter()
+            .try_fold(0u64, |acc, (_, m)| acc.checked_add(m.size))
+            .ok_or_else(|| KernelError::internal_error("sidecar sizes sum overflowed u64"))?;
+        let checkpoint_metadata = CheckpointMetadata::with_sidecar_tags(
+            self.version,
+            iter_state.add_actions_count(),
+            iter_state.remove_actions_count(),
+            sidecar_sizes_sum,
+            sidecar_schema_tag(&sidecar_file_schema)?,
+        )?;
+        let sidecar_batch = create_sidecar_action_batch(engine, &output_schema, &sidecar_metadata)?;
+
+        // Kernel and Delta Spark interpret v2Checkpoint as a UUID root. Including it for a
+        // classic filename would make both readers ignore the entire hint, including totals.
+        // Skip collecting both lists for classic roots and publish the existing flat hint.
+        let hint_actions =
+            if checkpoint_root_path.file_type == path::LogPathFileType::UuidCheckpoint {
+                Some((
+                    LastCheckpointV2::collect_sidecars(sidecar_batch.as_deref())?,
+                    LastCheckpointV2::collect_non_file_actions(
+                        &non_file_action_batches,
+                        &checkpoint_metadata,
+                    )?,
+                ))
+            } else {
+                None
+            };
+        let metadata_batch =
+            Self::create_checkpoint_metadata_batch(engine, &output_schema, checkpoint_metadata)?;
+        non_file_action_batches.push(metadata_batch.filtered_data.apply_selection_vector()?);
 
         // Write main checkpoint file: non-file actions + sidecar references
-        let checkpoint_path = self.checkpoint_path()?;
-        let main_data: Box<dyn KernelResultIterator<Box<dyn EngineData>>> =
-            Box::new(non_file_batches.into_iter().chain(sidecar_batch).map(Ok));
+        let main_data: Box<dyn KernelResultIterator<Box<dyn EngineData>>> = Box::new(
+            non_file_action_batches
+                .into_iter()
+                .chain(sidecar_batch)
+                .map(Ok),
+        );
         let main_size = metrics.write_parquet_file(
             engine.parquet_handler().as_ref(),
-            checkpoint_path.clone(),
+            checkpoint_root_path.location.clone(),
             main_data,
             false,
         )?;
 
-        // size_in_bytes covers the main checkpoint file plus all sidecar files.
-        let sidecar_sizes_sum = sidecar_metas
-            .iter()
-            .try_fold(0u64, |acc, (_, m)| acc.checked_add(m.size))
-            .ok_or_else(|| KernelError::internal_error("sidecar sizes sum overflowed u64"))?;
-        let sidecar_count = sidecar_metas.len() as u64;
-        build_written_checkpoint_info(
-            engine,
-            &checkpoint_path,
+        let file_meta =
+            verify_written_file(engine, &checkpoint_root_path.location, main_size, metrics)?;
+        let mut checkpoint_info = build_written_checkpoint_info(
+            file_meta,
             iter_state,
-            main_size,
             sidecar_sizes_sum,
-            sidecar_count,
-            &metrics,
-        )
-    }
-
-    /// Writes a checkpoint without sidecars, will automatically choose V1 or V2
-    /// based on the table features.
-    pub(crate) fn write_checkpoint_without_sidecars(
-        &self,
-        engine: &dyn Engine,
-        metrics: CheckpointMetrics,
-    ) -> KernelResult<WrittenCheckpointInfo> {
-        let checkpoint_path = self.checkpoint_path()?;
-        let (data_iter, _) = self.checkpoint_data_with_schema(engine, metrics.clone())?;
-        let state = data_iter.state();
-        let preparation_metrics = metrics.clone();
-        let lazy_data = data_iter.map(move |r| {
-            r.and_then(|f| {
-                let _timer = preparation_metrics.start(CheckpointPhase::OutputPreparation);
-                f.apply_selection_vector()
-            })
-        });
-        let main_size = metrics.write_parquet_file(
-            engine.parquet_handler().as_ref(),
-            checkpoint_path.clone(),
-            Box::new(lazy_data),
-            false,
+            sidecar_metadata.len() as u64,
+            metadata_batch.actions_count,
         )?;
-
-        build_written_checkpoint_info(
-            engine,
-            &checkpoint_path,
-            state,
-            main_size,
-            0, /* sidecar_sizes_sum */
-            0, /* sidecar_count */
-            &metrics,
-        )
+        if let Some((sidecar_files, non_file_actions)) = hint_actions {
+            checkpoint_info.v2_checkpoint = Some(LastCheckpointV2::from_parts(
+                checkpoint_root_path.filename,
+                Some(checkpoint_info.file_meta.size_as_i64()?),
+                Some(checkpoint_info.file_meta.last_modified),
+                sidecar_files,
+                non_file_actions,
+            ));
+        }
+        Ok(checkpoint_info)
     }
 
-    /// Creates the checkpoint metadata action for V2 checkpoints.
-    ///
-    /// This function generates the [`CheckpointMetadata`] action that must be included in the
-    /// V2 spec checkpoint file. This action contains metadata about the checkpoint, particularly
-    /// its version and tags.
-    ///
-    /// # Implementation Details
-    ///
-    /// The function creates a single-row [`EngineData`] batch using the output checkpoint
-    /// schema, with all action fields (add, remove, etc.) set to null except for the
-    /// `checkpointMetadata` field. This ensures the checkpoint metadata batch has the same
-    /// schema as other action batches, allowing them to be written to the same Parquet file.
-    ///
-    /// The batch is created directly with the output schema and does not go through the stats
-    /// transform pipeline, since it contains no `add` actions to transform.
-    ///
-    /// # Returns:
-    /// An [`ActionReconciliationBatch`] including the single-row [`EngineData`] batch along with
-    /// an accompanying selection vector with a single `true` value, indicating the action in
-    /// the batch should be included in the checkpoint.
+    /// Wraps the supplied [`CheckpointMetadata`] action in a single selected row using the
+    /// checkpoint output schema. All other action columns are null. This batch bypasses the
+    /// stats transform because it contains no Add actions.
     fn create_checkpoint_metadata_batch(
-        &self,
         engine: &dyn Engine,
         schema: &SchemaRef,
+        metadata: CheckpointMetadata,
     ) -> KernelResult<ActionReconciliationBatch> {
-        // Build the checkpointMetadata struct value. `tags` is left unset (null) since kernel
-        // does not currently emit checkpoint tags.
-        let checkpoint_metadata_value: Scalar = CheckpointMetadata {
-            version: self.version,
-            tags: None,
-        }
-        .into();
+        let checkpoint_metadata_value: Scalar = metadata.into();
 
         // Build an action row with only the checkpointMetadata field set; all others null.
         let row: Vec<Scalar> = schema
@@ -862,7 +1002,6 @@ pub(crate) fn ensure_standalone_checkpoint_supported(
 /// TODO(#838): Add `checksum` field to `_last_checkpoint` file
 /// TODO(#839): Add `checkpoint_schema` field to `_last_checkpoint` file
 /// TODO(#1054): Add `tags` field to `_last_checkpoint` file
-/// TODO(#1052): Add `v2Checkpoint` field to `_last_checkpoint` file
 pub(crate) fn create_last_checkpoint_data(
     engine: &dyn Engine,
     version: i64,
@@ -880,6 +1019,14 @@ pub(crate) fn create_last_checkpoint_data(
             add_actions_counter.into(),
         ]],
     )
+}
+
+/// Inputs to the checkpoint root writer after the sidecar writer drains the action stream.
+struct CheckpointRootParts {
+    sidecar_file_schema: SchemaRef,
+    sidecar_metadata: Vec<(String, FileMeta)>,
+    non_file_action_batches: Vec<Box<dyn EngineData>>,
+    iter_state: Arc<ActionReconciliationIteratorState>,
 }
 
 /// Writes one sidecar file. Returns `None` if the splitter yielded no rows for this sidecar.
@@ -932,16 +1079,27 @@ fn verify_written_file(
     Ok(meta)
 }
 
+/// Match Delta Spark's default checkpointSchema.writeThresholdLength in UTF-16 code units.
+const MAX_SIDECAR_SCHEMA_LENGTH: usize = 20_000;
+
+/// Structured stats repeat wide schemas in minValues, maxValues and nullCount. Omit large
+/// schema tags so readers can discover the schema from a sidecar footer instead.
+fn sidecar_schema_tag(schema: &StructType) -> KernelResult<Option<String>> {
+    let json = serde_json::to_string(schema).map_err(|e| {
+        KernelError::checkpoint_write(format!(
+            "failed to serialize {SIDECAR_FILE_SCHEMA_TAG} tag: {e}"
+        ))
+    })?;
+    Ok((json.encode_utf16().count() <= MAX_SIDECAR_SCHEMA_LENGTH).then_some(json))
+}
+
 fn build_written_checkpoint_info(
-    engine: &dyn Engine,
-    checkpoint_path: &Url,
+    file_meta: FileMeta,
     state: Arc<ActionReconciliationIteratorState>,
-    written_size: u64,
     sidecar_sizes_sum: u64,
-    sidecar_count: u64,
-    metrics: &CheckpointMetrics,
+    num_sidecars: u64,
+    num_checkpoint_metadata_actions: i64,
 ) -> KernelResult<WrittenCheckpointInfo> {
-    let file_meta = verify_written_file(engine, checkpoint_path, written_size, metrics)?;
     let total_size_in_bytes = file_meta
         .size
         .checked_add(sidecar_sizes_sum)
@@ -952,15 +1110,18 @@ fn build_written_checkpoint_info(
     let state = Arc::into_inner(state).ok_or_else(|| {
         KernelError::internal_error("ActionReconciliationIteratorState Arc has other references")
     })?;
-    let last_checkpoint_stats = LastCheckpointHintStats::from_reconciliation_state(
-        state,
-        total_size_in_bytes,
-        sidecar_count,
-    )?;
+    let last_checkpoint_stats =
+        LastCheckpointHintStats::from_reconciliation_state_with_checkpoint_metadata(
+            state,
+            total_size_in_bytes,
+            num_sidecars,
+            num_checkpoint_metadata_actions,
+        )?;
     Ok(WrittenCheckpointInfo {
         file_meta,
         last_checkpoint_stats,
+        v2_checkpoint: None,
         num_remove_files,
-        num_sidecars: sidecar_count,
+        num_sidecars,
     })
 }
