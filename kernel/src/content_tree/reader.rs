@@ -28,6 +28,7 @@ use crate::content_tree::dv_conversion::{
     ADD_DV_HELPER_SCHEMA, AddDeletionVectorColumns, add_deletion_vector_expression,
 };
 use crate::content_tree::file_metadata::{CLUSTERING_PROVIDER_TYPE, FileMetadataFieldIds};
+use crate::content_tree::partition_values::PartitionRead;
 use crate::content_tree::stats::{
     file_metadata_stats_field, parsed_stats_expression, projected_stats_schema,
 };
@@ -94,7 +95,7 @@ pub(crate) fn read_add_actions_from_amt(
 ) -> Result<Box<dyn KernelResultIterator<FilteredEngineData>>> {
     let table_root = &ctx.table_root;
     let root = checkpoint.root_filemeta(table_root)?;
-    let kind = ManifestKind::root(ctx.content_stats());
+    let kind = ManifestKind::root(ctx.content_stats()).with_partition(ctx.partition.as_ref());
     let converter = make_root_entry_converter(engine, ctx, &kind)?;
     let leaf_filter = ctx
         .stats
@@ -145,6 +146,9 @@ pub(crate) struct ReadContext {
     /// The file metadata fields to restore from `content_stats`. The caller supplies the mapping
     /// because the reader does not look up the table's configuration.
     pub(crate) file_metadata: FileMetadataRead,
+    /// The partition columns whose `partition` tuple each entry carries, or `None` for an
+    /// unpartitioned table. Must be built for the checkpoint being read.
+    pub(crate) partition: Option<PartitionRead>,
 }
 
 impl ReadContext {
@@ -335,7 +339,7 @@ impl StatsRead {
             Some(skipping.predicate.clone()),
             Some(&self.schema),
             self.expression.clone(),
-            // TODO(#3320): pass partition values once the content tree carries them.
+            // TODO(#3320): leaves are skipped by content stats only; add the partition tuple here.
             None,
             Arc::new(null_lit(DataType::BOOLEAN)),
             // No root entry is a Remove whose partition predicate needs guarding.
@@ -509,6 +513,20 @@ impl ManifestKind {
             )),
             helpers: LEAF_HELPER_SCHEMA.clone(),
         }
+    }
+}
+
+impl ManifestKind {
+    /// Extends the read schema with the `partition` tuple of a partitioned table. Used by
+    /// [`read_add_actions_from_amt`] and the leaf reads, so the tuple reaches the entry converter.
+    fn with_partition(mut self, partition: Option<&PartitionRead>) -> Self {
+        if let Some(partition) = partition {
+            self.read_schema = schema_with(
+                self.read_schema.as_ref(),
+                [&StructType::new_unchecked([partition.schema_field()])],
+            );
+        }
+        self
     }
 }
 
@@ -766,7 +784,7 @@ impl LeafToAddActions {
             )));
         }
         let mut converter: Option<EntryConverter> = None;
-        let kind = ManifestKind::leaf(ctx.content_stats());
+        let kind = ManifestKind::leaf(ctx.content_stats()).with_partition(ctx.partition.as_ref());
         let (pending, files): (HashMap<_, _>, Vec<_>) = leaves
             .into_iter()
             .filter(|leaf| !leaf.skipped)
@@ -985,14 +1003,16 @@ fn build_entry_to_add_expression(
     base_row_id: &Expression,
     default_row_commit_version: &Expression,
 ) -> KernelResult<Expression> {
-    // TODO(#3320): read partition values from the entry's `partition` tuple once the read path
-    // carries a partition spec; the AMT root written by the minimal blind-append path is
-    // unpartitioned. The map type is taken from the action schema so its value-nullability
+    // Partitioned tables build the map from the entry's `partition` tuple. Unpartitioned tables
+    // have an empty map. The map type is taken from the action schema so its value-nullability
     // matches `Add.partitionValues`.
-    let empty_partition_values = lit(Scalar::Map(MapData::try_new(
-        partition_values_map_type()?,
-        Vec::<(Scalar, Scalar)>::new(),
-    )?));
+    let partition_values = match &ctx.partition {
+        Some(partition) => partition.partition_values_expression()?,
+        None => lit(Scalar::Map(MapData::try_new(
+            partition_values_map_type()?,
+            Vec::<(Scalar, Scalar)>::new(),
+        )?)),
+    };
 
     // `struct_expr_from_schema` fills every unmatched (nullable) field with a typed null.
     let add = struct_expr_from_schema(&ctx.action_schema(), |name| {
@@ -1001,9 +1021,7 @@ fn build_entry_to_add_expression(
                 Expression::column([ENCODED_PATH_HELPER]),
                 Expression::column([LOCATION]),
             ]),
-            // TODO(#3320): read partition values from the entry's `partition` tuple once the read
-            // path carries a partition spec.
-            n if n == PARTITION_VALUES_NAME => empty_partition_values.clone(),
+            n if n == PARTITION_VALUES_NAME => partition_values.clone(),
             n if n == SIZE_NAME => Expression::column([FILE_SIZE_IN_BYTES]),
             n if n == TAGS_NAME => Expression::column([TAGS]),
             // The AMT entry carries neither of these; both come from the caller's `ReadContext`.
@@ -1027,7 +1045,7 @@ fn build_entry_to_add_expression(
 
 /// The [`MapType`] of `Add.partitionValues`, read from the action schema so callers match its
 /// declared value-nullability.
-fn partition_values_map_type() -> KernelResult<MapType> {
+pub(super) fn partition_values_map_type() -> KernelResult<MapType> {
     match ADD_SCHEMA
         .field(PARTITION_VALUES_NAME)
         .map(StructField::data_type)
@@ -1429,6 +1447,7 @@ mod tests {
     /// Non-default values so a hard-coded `modificationTime` / `dataChange` would fail.
     fn read_ctx() -> ReadContext {
         ReadContext {
+            partition: None,
             table_root: table_root(),
             modification_time: 1234,
             data_change: false,
@@ -1936,6 +1955,7 @@ mod tests {
 
         // WHEN: reading the tree.
         let ctx = ReadContext {
+            partition: None,
             stats: with_stats.then(|| StatsRead::try_new(&checkpoint, &request).unwrap()),
             file_metadata: if with_clustering {
                 clustering_mapping()
@@ -2053,6 +2073,7 @@ mod tests {
         );
         let checkpoint = checkpoint_action_with_root(ROOT_PATH, root.size as i64, 1).unwrap();
         let ctx = ReadContext {
+            partition: None,
             file_metadata: clustering_mapping(),
             ..read_ctx()
         };
@@ -3963,6 +3984,7 @@ mod tests {
         let stats =
             StatsRead::try_new(checkpoint, &skipping_request(&schema, predicate, "phys_id"))?;
         let ctx = ReadContext {
+            partition: None,
             stats: Some(stats),
             file_metadata,
             ..read_ctx()
