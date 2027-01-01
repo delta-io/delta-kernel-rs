@@ -13,7 +13,8 @@ use crate::content_tree::stats::{
 };
 use crate::content_tree::{
     AMT_FORMAT_VERSION, CONTENT_STATS_FIELD_NAME, ContentTreeNodeEntry, DataContentType,
-    DataFileFormat, DeletionVectorInfo, ManifestInfo, TAGS, TrackingInfo, TrackingStatus,
+    DataFileFormat, DeletionVectorInfo, LOWER_BOUND, ManifestInfo, NULL_VALUE_COUNT, TAGS,
+    TrackingInfo, TrackingStatus, UPPER_BOUND,
 };
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
 use crate::expressions::{ArrayData, Scalar, StructData};
@@ -134,6 +135,40 @@ pub(crate) fn write_manifest(
     entries: &[ContentTreeNodeEntry],
 ) -> FileMeta {
     write_batch(engine, location, entry_batch(engine, entries))
+}
+
+/// Builds partition stats with the given lower bounds and null counts in schema order.
+pub(crate) fn partition_stats(
+    schema: &StructType,
+    values: &[Option<(Scalar, Option<i64>)>],
+) -> Scalar {
+    assert_eq!(schema.num_fields(), values.len());
+    let stats = schema
+        .fields()
+        .zip(values)
+        .map(|(field, value)| {
+            let Some((bound, null_count)) = value else {
+                return Scalar::Null(field.data_type().clone());
+            };
+            let DataType::Struct(children) = field.data_type() else {
+                panic!("partition stats must be a struct")
+            };
+            let child_values = children
+                .fields()
+                .map(|child| match child.name().as_str() {
+                    LOWER_BOUND | UPPER_BOUND => bound.clone(),
+                    NULL_VALUE_COUNT => null_count
+                        .map(Scalar::Long)
+                        .unwrap_or(Scalar::Null(DataType::LONG)),
+                    _ => Scalar::Null(child.data_type().clone()),
+                })
+                .collect();
+            Scalar::Struct(
+                StructData::try_new(Arc::new(children.as_ref().clone()), child_values).unwrap(),
+            )
+        })
+        .collect();
+    Scalar::Struct(StructData::try_new(Arc::new(schema.clone()), stats).unwrap())
 }
 
 /// Writes `entries` like [`write_manifest`], but without the `tags` column, which writers may omit.
@@ -262,6 +297,65 @@ pub(crate) fn with_clustering_stats(x: Scalar, lower_bound: Scalar) -> Scalar {
         .chain([clustering_stats_value(lower_bound)])
         .collect();
     Scalar::Struct(StructData::try_new(content_stats_with_clustering().into(), values).unwrap())
+}
+
+/// Field ID of the STRING partition column `name` (physical `phys_name`) of
+/// `test_schema_flat_with_column_mapping`.
+pub(crate) const PARTITION_FIELD_ID: i32 = 2;
+
+/// The partition stats field of [`PARTITION_FIELD_ID`].
+fn partition_stats_field() -> StructField {
+    stats_schema(&StructType::new_unchecked([field_with_id(
+        "phys_name",
+        DataType::STRING,
+        true,
+        PARTITION_FIELD_ID,
+    )]))
+    .unwrap()
+    .fields()
+    .next()
+    .cloned()
+    .unwrap()
+}
+
+/// The `content_stats` of [`x_full_stats`] followed by the partition stats of
+/// [`PARTITION_FIELD_ID`], and the mapped `clusteringProvider` field when `clustering` is set.
+pub(crate) fn content_stats_with_partition(clustering: bool) -> StructType {
+    let clustering = clustering.then(clustering_field);
+    StructType::new_unchecked(
+        x_full_stats()
+            .fields()
+            .cloned()
+            .chain([partition_stats_field()])
+            .chain(clustering),
+    )
+}
+
+/// The value of [`content_stats_with_partition`] whose partition `lower_bound` is `partition` and,
+/// when `clustering` is set, whose `clusteringProvider` `lower_bound` is it.
+pub(crate) fn content_stats_value_with_partition(
+    partition: Scalar,
+    clustering: Option<Scalar>,
+) -> Scalar {
+    let Scalar::Struct(x) = x_full_stats_value() else {
+        panic!("content_stats must be a struct");
+    };
+    let partition_schema = StructType::new_unchecked([partition_stats_field()]);
+    let Scalar::Struct(wrapped) = partition_stats(&partition_schema, &[Some((partition, Some(0)))])
+    else {
+        panic!("partition stats must be a struct");
+    };
+    let has_clustering = clustering.is_some();
+    let values = x
+        .values()
+        .iter()
+        .chain(wrapped.values())
+        .cloned()
+        .chain(clustering.map(clustering_stats_value))
+        .collect();
+    Scalar::Struct(
+        StructData::try_new(content_stats_with_partition(has_clustering).into(), values).unwrap(),
+    )
 }
 
 /// A physical table schema whose only column `x` (field ID 1) is a LONG.

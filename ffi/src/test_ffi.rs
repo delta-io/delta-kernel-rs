@@ -164,6 +164,7 @@ pub unsafe extern "C" fn get_testing_kernel_expression() -> Handle<SharedExpress
         Expr::cast(col!("c"), DataType::INTEGER),
         Expr::cast_strict(col!("c"), DataType::INTEGER),
         col!("m").map_len(),
+        col!("v").partition_value_to_string(),
         Expr::map_to_struct(col!("pv"), MapToStructOptions::default()),
         Expr::map_to_struct(
             col!("pv"),

@@ -12,27 +12,32 @@ use url::Url;
 use super::get_files_for_scan;
 use crate::arrow::array::{AsArray as _, StringArray};
 use crate::arrow::datatypes::Int64Type;
+use crate::content_tree::stats::{field_with_id, stats_schema};
 use crate::content_tree::test_utils::{
-    added_data_entry, data_manifest_entry, write_manifest, write_manifest_with_stats, x_full_stats,
-    x_stats,
+    added_data_entry, data_manifest_entry, partition_stats, write_manifest,
+    write_manifest_with_stats, x_full_stats, x_stats,
 };
 use crate::content_tree::{ContentTreeNodeEntry, TrackingInfo, TrackingStatus};
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
 use crate::expressions::{Predicate as Pred, Scalar, col, column_name, lit};
+use crate::partition::serialization::serialize_partition_value;
+use crate::scan::state::{ScanFile, transform_to_logical};
 use crate::scan::{ScanMetadata, StatsOptions};
-use crate::schema::{SchemaRef, StructType, schema_ref};
-use crate::table_features::ColumnMappingMode;
+use crate::schema::{
+    ColumnMetadataKey, DataType, MetadataValue, SchemaRef, StructField, StructType, schema_ref,
+};
+use crate::table_features::{ColumnMappingMode, TableFeature};
 use crate::transaction::BASE_ADD_FILES_SCHEMA;
 use crate::unit_test_utils::adaptive_metadata_fixtures::{
     checkpoint_action_with_root, commit_file_changes, commit_files, commit_root_manifest,
     commit_root_manifest_file, create_adaptive_metadata_table, protocol_and_metadata_lines,
-    setup_adaptive_metadata_table, write_commit_after_manifest_commit,
+    setup_adaptive_metadata_table, write_commit_after_manifest_commit, write_ict_commit,
     write_manifest_commit_keeping_pm,
 };
 use crate::unit_test_utils::{
-    assert_result_error_with_message, parse_json_batch, string_array_to_engine_data,
-    test_schema_flat_with_column_mapping,
+    adaptive_metadata_table_configuration, assert_result_error_with_message, parse_json_batch,
+    string_array_to_engine_data, test_schema_flat_with_column_mapping,
 };
 use crate::{Engine, EngineData, FileMeta, Result, Snapshot, Version};
 
@@ -140,22 +145,183 @@ fn scan_reads_leaf_manifests() {
 }
 
 #[test]
-fn scan_of_partitioned_table_with_checkpoint_action_is_unsupported() {
+fn scan_prunes_tree_files_and_restores_partition_values() {
+    // GIVEN: a tree with two files in distinct partitions, keyed by column field ID.
     let engine = SyncEngine::in_memory();
     create_adaptive_metadata_table(&engine, &table_root(), &["id"]);
-    let version = commit_root_manifest(
+    let stats_schema = stats_schema(&StructType::new_unchecked([field_with_id(
+        "producer_name",
+        DataType::LONG,
+        true,
+        1,
+    )]))
+    .unwrap();
+    let stats = |value| partition_stats(&stats_schema, &[Some((Scalar::Long(value), Some(0)))]);
+    let root = write_manifest_with_stats(
         &engine,
-        &table_root(),
-        "metadata/root.parquet",
-        &[added_data_entry("a.parquet", 1, 1, 0, 0)],
+        table_root().join("metadata/root.parquet").unwrap(),
+        &[
+            added_data_entry("a.parquet", 1, 1, 0, 0),
+            added_data_entry("b.parquet", 1, 1, 1, 0),
+        ],
+        &stats_schema,
+        vec![stats(1), stats(2)],
     );
+    let version = commit_root_manifest_file(&engine, &table_root(), root);
+    let predicate = Arc::new(Pred::eq(col!("id"), lit(2i64)));
+    let scan = snapshot_at(&engine, version)
+        .scan_builder()
+        .with_predicate(predicate)
+        .build()
+        .unwrap();
+
+    // WHEN: planning the scan with the partition predicate.
+    let mut files = Vec::new();
+    for metadata in scan.scan_metadata(&engine).unwrap() {
+        files = metadata
+            .unwrap()
+            .visit_scan_files(files, |files: &mut Vec<ScanFile>, file| files.push(file))
+            .unwrap();
+    }
+
+    // THEN: only the matching file and its physical partition value are returned.
+    let [file] = files.as_slice() else {
+        panic!("expected one file, got {files:?}")
+    };
+    assert_eq!(file.path, "b.parquet");
+    assert_eq!(
+        file.partition_values.get("phys_id").map(String::as_str),
+        Some("2")
+    );
+    // WHEN: applying the per-file logical transform to a data row.
+    let data = engine
+        .evaluation_handler()
+        .create_many(
+            scan.physical_schema().clone(),
+            vec![vec![Scalar::from("x")]],
+        )
+        .unwrap();
+    let result = transform_to_logical(
+        &engine,
+        data,
+        scan.physical_schema(),
+        scan.logical_schema(),
+        file.transform.clone(),
+    )
+    .unwrap()
+    .try_into_record_batch()
+    .unwrap();
+    // THEN: the transformed row contains the selected partition value.
+    assert_eq!(
+        result
+            .column_by_name("id")
+            .unwrap()
+            .as_primitive::<Int64Type>()
+            .value(0),
+        2
+    );
+}
+
+fn physical_field(name: &str, id: i64, data_type: DataType) -> StructField {
+    StructField::nullable(name, data_type).with_metadata([
+        (
+            ColumnMetadataKey::ColumnMappingId.as_ref(),
+            MetadataValue::Number(id),
+        ),
+        (
+            ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+            MetadataValue::String(format!("phys_{name}")),
+        ),
+    ])
+}
+
+#[rstest]
+#[case::timestamp_ntz(Scalar::TimestampNtz(1_700_000_000_123_456))]
+#[case::timestamp_ntz_before_epoch(Scalar::TimestampNtz(-1))]
+#[case::timestamp(Scalar::Timestamp(1_700_000_000_123_456))]
+#[case::float(Scalar::Float(1.0e20))]
+#[case::double(Scalar::Double(-0.5))]
+#[case::decimal(Scalar::decimal(-5, 10, 2).unwrap())]
+fn scan_transform_restores_non_string_partition_value(#[case] value: Scalar) {
+    // GIVEN: a tree whose only file is partitioned by a column of the value's type.
+    let engine = SyncEngine::in_memory();
+    let data_type = value.data_type();
+    let table_schema = schema_ref! {
+        (physical_field("part", 1, data_type.clone())),
+        (physical_field("name", 2, DataType::STRING)),
+    };
+    let config = adaptive_metadata_table_configuration(
+        table_schema,
+        &[TableFeature::TimestampWithoutTimezone],
+    );
+    let mut metadata = serde_json::to_value(config.metadata()).unwrap();
+    metadata["partitionColumns"] = json!(["part"]);
+    let actions = format!(
+        "{}\n{}",
+        json!({ "protocol": config.protocol() }),
+        json!({ "metaData": metadata })
+    );
+    write_ict_commit(&engine, &table_root(), 0, None, &actions);
+    let stats_schema = stats_schema(&StructType::new_unchecked([field_with_id(
+        "producer_name",
+        data_type,
+        true,
+        1,
+    )]))
+    .unwrap();
+    let root = write_manifest_with_stats(
+        &engine,
+        table_root().join("metadata/root.parquet").unwrap(),
+        &[added_data_entry("a.parquet", 1, 1, 0, 0)],
+        &stats_schema,
+        vec![partition_stats(
+            &stats_schema,
+            &[Some((value.clone(), Some(0)))],
+        )],
+    );
+    let version = commit_root_manifest_file(&engine, &table_root(), root);
     let scan = snapshot_at(&engine, version)
         .scan_builder()
         .build()
         .unwrap();
-    assert_result_error_with_message(
-        scan.scan_metadata(&engine).map(|_| ()),
-        r#"partition columns: ["id"]"#,
+
+    // WHEN: planning the scan and applying the file's logical transform to a data row.
+    let mut files = Vec::new();
+    for metadata in scan.scan_metadata(&engine).unwrap() {
+        files = metadata
+            .unwrap()
+            .visit_scan_files(files, |files: &mut Vec<ScanFile>, file| files.push(file))
+            .unwrap();
+    }
+    let [file] = files.as_slice() else {
+        panic!("expected one file, got {files:?}")
+    };
+    let data = engine
+        .evaluation_handler()
+        .create_many(
+            scan.physical_schema().clone(),
+            vec![vec![Scalar::from("x")]],
+        )
+        .unwrap();
+    let result = transform_to_logical(
+        &engine,
+        data,
+        scan.physical_schema(),
+        scan.logical_schema(),
+        file.transform.clone(),
+    )
+    .unwrap()
+    .try_into_record_batch()
+    .unwrap();
+
+    // THEN: the partition value round-trips through its serialized string to the typed column.
+    assert_eq!(
+        file.partition_values.get("phys_part").cloned(),
+        serialize_partition_value(&value).unwrap()
+    );
+    assert_eq!(
+        result.column_by_name("part").unwrap(),
+        &value.to_array(1).unwrap()
     );
 }
 

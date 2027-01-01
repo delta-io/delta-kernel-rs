@@ -603,6 +603,7 @@ impl From<&UnaryExpression> for proto_expr::UnaryExpression {
                 } => full_precision_timestamps,
                 UnaryExpressionOp::UriEncodeFileLocation => false,
                 UnaryExpressionOp::MapLen => false,
+                UnaryExpressionOp::PartitionValueToString => false,
             },
         }
     }
@@ -744,6 +745,9 @@ impl From<UnaryExpressionOp> for proto_expr::UnaryExpressionOp {
                 proto_expr::UnaryExpressionOp::UriEncodeFileLocation
             }
             UnaryExpressionOp::MapLen => proto_expr::UnaryExpressionOp::MapLen,
+            UnaryExpressionOp::PartitionValueToString => {
+                proto_expr::UnaryExpressionOp::PartitionValueToString
+            }
         }
     }
 }
@@ -2530,6 +2534,11 @@ mod tests {
         proto_expr::UnaryExpressionOp::MapLen,
         false
     )]
+    #[case::partition_value_to_string(
+        UnaryExpressionOp::PartitionValueToString,
+        proto_expr::UnaryExpressionOp::PartitionValueToString,
+        false
+    )]
     fn from_unary_expression(
         #[case] op: UnaryExpressionOp,
         #[case] expected_op: proto_expr::UnaryExpressionOp,
@@ -2753,6 +2762,10 @@ mod tests {
         proto_expr::UnaryExpressionOp::UriEncodeFileLocation
     )]
     #[case(UnaryExpressionOp::MapLen, proto_expr::UnaryExpressionOp::MapLen)]
+    #[case(
+        UnaryExpressionOp::PartitionValueToString,
+        proto_expr::UnaryExpressionOp::PartitionValueToString
+    )]
     fn from_unary_expression_op(
         #[case] op: UnaryExpressionOp,
         #[case] expected: proto_expr::UnaryExpressionOp,

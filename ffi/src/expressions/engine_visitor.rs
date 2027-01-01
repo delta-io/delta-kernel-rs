@@ -200,6 +200,11 @@ pub struct EngineExpressionVisitor {
     /// The map sub-expression will be in a _one_ item list identified by `child_list_id`. See
     /// [`UnaryExpressionOp::MapLen`] for the result the implementation must produce.
     pub visit_map_len: VisitUnaryFn,
+    /// Visits the `PartitionValueToString` unary operator belonging to the list identified by
+    /// `sibling_list_id`. The sub-expression will be in a _one_ item list identified by
+    /// `child_list_id`. See [`UnaryExpressionOp::PartitionValueToString`] for the serialization
+    /// the implementation must produce.
+    pub visit_partition_value_to_string: VisitUnaryFn,
     /// Visits the `ParseJson` expression belonging to the list identified by `sibling_list_id`.
     /// The sub-expression (JSON string) will be in a _one_ item list identified by
     /// `child_list_id`. The `output_schema` handle specifies the schema to parse the JSON
@@ -712,6 +717,12 @@ fn visit_expression_impl(
                 UnaryExpressionOp::MapLen => {
                     (visitor.visit_map_len)(visitor.data, sibling_list_id, child_list_id)
                 }
+                UnaryExpressionOp::PartitionValueToString => (visitor
+                    .visit_partition_value_to_string)(
+                    visitor.data,
+                    sibling_list_id,
+                    child_list_id,
+                ),
             }
         }
         Expression::Binary(BinaryExpression { op, left, right }) => {
@@ -1061,6 +1072,7 @@ mod tests {
             visit_to_json: ignore_to_json,
             visit_uri_encode_file_location: ignore_child_list,
             visit_map_len: ignore_child_list,
+            visit_partition_value_to_string: ignore_child_list,
             visit_parse_json: ignore_parse_json,
             visit_map_to_struct,
             visit_lt: ignore_child_list,
