@@ -57,6 +57,19 @@ We welcome contributors who use AI coding tools, but all contributions must refl
 understanding of the changes being made. Please read our [AI Policy](AI_POLICY.md) before
 submitting a PR.
 
+### AI-Generated Review Comments
+
+Start every AI-generated review comment with one of these prefixes:
+
+- `[🤖]` for AI-generated comments that have not been reviewed by a human.
+- `[🤖 + 🧑]` for AI-generated comments that a human has reviewed before posting.
+
+Use the prefix on each comment, including inline comments, rather than only on the review summary.
+Only use `[🤖 + 🧑]` when a human has checked the comment's accuracy and relevance to the change.
+These labels do not change the [AI Policy](AI_POLICY.md#what-we-will-not-accept): contributors must
+review AI-assisted comments before posting. Unreviewed AI comments are allowed only from bots or
+agents explicitly configured by project maintainers.
+
 ## Forking and Setup
 
 1. Fork the repository into your account
