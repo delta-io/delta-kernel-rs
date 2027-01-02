@@ -29,6 +29,47 @@ class CatalogCommitterTest {
     @TempDir Path directory;
 
     @ParameterizedTest
+    @ValueSource(longs = {1, 2})
+    void snapshotLoadsMixedPublishedAndStagedCatalogTail(long targetVersion) throws Exception {
+        // GIVEN: the catalog returns published version 1 and staged version 2 in one log tail.
+        FileMeta original = writeCatalogManagedV1StagedTable(directory);
+        Path originalPath = Path.of(URI.create(original.location()));
+        Path logDir = directory.resolve("_delta_log");
+        Path publishedPath = logDir.resolve("00000000000000000001.json");
+        Files.move(originalPath, publishedPath);
+        FileMeta published = new FileMeta(publishedPath.toUri().toString(),
+            Files.getLastModifiedTime(publishedPath).toMillis(), Files.size(publishedPath));
+        Path stagedPath = logDir.resolve("_staged_commits")
+            .resolve(String.format("%020d.%s.json", 2L, UUID.randomUUID()));
+        Files.writeString(stagedPath,
+            Files.readString(publishedPath, StandardCharsets.UTF_8)
+                .replace("1612345679", "1612345680"),
+            StandardCharsets.UTF_8);
+        FileMeta staged = new FileMeta(stagedPath.toUri().toString(),
+            Files.getLastModifiedTime(stagedPath).toMillis(), Files.size(stagedPath));
+
+        // WHEN: the bundled native kernel builds the latest or a time-travel snapshot.
+        try (Engine engine = Engine.defaultEngine(Map.of());
+                SnapshotBuilder builder = SnapshotBuilder.forTable(
+                    engine, directory.toUri().toString())) {
+            builder.withMaxCatalogVersion(2).withLogTail(List.of(published, staged));
+            if (targetVersion == 1) builder.atVersion(targetVersion);
+            try (Snapshot snapshot = builder.build()) {
+                // THEN: replay uses the original paths and reads the selected commit's timestamp.
+                assertEquals(targetVersion, snapshot.version());
+                assertEquals(1612345678L + targetVersion, snapshot.timestamp());
+                assertEquals(List.of("id"),
+                    snapshot.schema().fields().stream().map(StructField::name).toList());
+                List<FileMeta> commits = snapshot.logSegment().commitFiles();
+                assertEquals(targetVersion + 1, commits.size());
+                assertEquals(published, commits.get(1));
+                if (targetVersion == 2) assertEquals(staged, commits.get(2));
+                assertFalse(Files.exists(originalPath));
+            }
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(ints = {0, 1, 2})
     void updateConsumesCommitterAndContainsCallbackFailures(int mode) throws Exception {
         FileMeta staged = writeCatalogManagedV1StagedTable(directory);

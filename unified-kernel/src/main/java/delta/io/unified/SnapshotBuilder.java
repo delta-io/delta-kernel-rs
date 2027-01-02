@@ -47,7 +47,13 @@ public interface SnapshotBuilder extends AutoCloseable {
      */
     SnapshotBuilder withMaxCatalogVersion(long version);
 
-    /** Supplies encoded log-file URLs; kernel-rs validates and copies the file metadata. */
+    /**
+     * Supplies encoded log-file URLs; kernel-rs validates and copies the file metadata.
+     * A catalog response may mix published commits under {@code _delta_log/} and staged commits
+     * under {@code _delta_log/_staged_commits/}. Preserve each returned URL rather than rewriting
+     * published paths as staged paths. Entries must be ascending and contiguous without duplicates.
+     * Staged commits must be catalog-ratified and require {@link #withMaxCatalogVersion(long)}.
+     */
     SnapshotBuilder withLogTail(List<FileMeta> files);
 
     /**
