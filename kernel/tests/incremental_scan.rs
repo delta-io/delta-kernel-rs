@@ -1928,9 +1928,8 @@ async fn static_skip_all_and_tautology(
     Ok(())
 }
 
-// Consumer classification (`into_summary_against_base_*`) composes with the predicate: base
-// intersection runs over the predicate-pruned live Adds, so a base key whose file the
-// predicate dropped is not reported as a duplicate.
+// Consumer classification (`into_summary_against_base_*`) composes with the predicate: a re-add
+// supersedes its base entry whether or not the predicate pruned it, so both are duplicates.
 #[tokio::test]
 async fn against_base_classification_composes_with_predicate()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -1956,8 +1955,7 @@ async fn against_base_classification_composes_with_predicate()
         .at_version(1)
         .build(engine.as_ref())?;
 
-    // Both files are in the consumer's base. Only the predicate-surviving one should classify
-    // as a duplicate; the dropped file was pruned before base intersection.
+    // Both files are in the consumer's base, and the range re-adds both.
     let base_keys = [key("matches.parquet"), key("dropped.parquet")];
     let predicate: PredicateRef = Arc::new(Pred::from_expr(expr!(col("id") > 25i32)));
     let stream = target
@@ -1969,10 +1967,88 @@ async fn against_base_classification_composes_with_predicate()
 
     assert_eq!(
         summary.duplicate_adds,
-        HashSet::from([key("matches.parquet")]),
-        "the pruned file is not classified as a duplicate"
+        HashSet::from([key("matches.parquet"), key("dropped.parquet")]),
+        "a pruned re-add still masks its base entry"
     );
     assert!(summary.removes.is_empty());
+
+    Ok(())
+}
+
+// A re-add can move a cached file out of the predicate. Its new Add is pruned, but the base entry
+// holds stale partition values, so the documented `removes U duplicate_adds` mask must evict it.
+#[rstest]
+#[case::re_add_only(vec![add_partitioned("moved.parquet", "val", "y")])]
+#[case::remove_then_re_add(vec![
+    remove_action("moved.parquet"),
+    add_partitioned("moved.parquet", "val", "y"),
+])]
+#[tokio::test]
+async fn re_add_pruned_by_predicate_evicts_stale_base_entry(
+    #[case] range_commits: Vec<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: a base listing for `val = 'x'` caches two files, then the range re-adds one of them
+    // with `val = 'y'`.
+    let (storage, engine, table_url) = setup_test();
+    let table_root = table_url.as_str();
+    add_commit(
+        table_root,
+        storage.as_ref(),
+        0,
+        actions_to_string_partitioned(vec![TestAction::Metadata]),
+    )
+    .await?;
+    let base_adds = [
+        add_partitioned("moved.parquet", "val", "x"),
+        add_partitioned("unchanged.parquet", "val", "x"),
+    ]
+    .join("\n");
+    add_commit(table_root, storage.as_ref(), 1, base_adds).await?;
+    let base = Snapshot::builder_for(table_root)
+        .at_version(1)
+        .build(engine.as_ref())?;
+    let predicate: PredicateRef = Arc::new(Pred::from_expr(expr!(col("val") == "x")));
+    let base_keys: HashSet<_> = full_scan_surviving_paths(
+        base,
+        engine.as_ref(),
+        predicate.clone(),
+        PartitionValuesOptions::default(),
+    )?
+    .iter()
+    .map(|path| key(path))
+    .collect();
+    assert_eq!(
+        base_keys,
+        HashSet::from([key("moved.parquet"), key("unchanged.parquet")])
+    );
+    for (version, commit) in (2..).zip(range_commits) {
+        add_commit(table_root, storage.as_ref(), version, commit).await?;
+    }
+    let target = Snapshot::builder_for(table_root).build(engine.as_ref())?;
+
+    // WHEN: both against-base variants classify the range under the same predicate.
+    let build_stream = || {
+        target
+            .clone()
+            .incremental_scan_builder(1)
+            .with_predicate(predicate.clone())
+            .build(engine.as_ref())
+            .map(|stream| stream.expect("expected Some(stream)"))
+    };
+    let listings = [
+        build_stream()?.into_listing_against_base_iter(&base_keys)?,
+        build_stream()?.into_listing_against_base_closure(|k| base_keys.contains(k))?,
+    ];
+
+    // THEN: masking the base leaves only the unchanged file, and the pruned Add is not streamed.
+    for listing in listings {
+        assert_eq!(classified_add_count(&listing), 0);
+        let mut reconciled = base_keys.clone();
+        reconciled.retain(|k| {
+            !listing.summary.removes.contains(k) && !listing.summary.duplicate_adds.contains(k)
+        });
+        assert_eq!(reconciled, HashSet::from([key("unchanged.parquet")]));
+    }
 
     Ok(())
 }

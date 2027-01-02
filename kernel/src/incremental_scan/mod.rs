@@ -203,6 +203,7 @@ impl IncrementalScanBuilder {
             add_skipping,
             seen_file_keys: HashSet::new(),
             live_adds: HashSet::new(),
+            pruned_adds: HashSet::new(),
             removes: HashSet::new(),
             errored: false,
             dv_normalization_root: self
@@ -290,6 +291,8 @@ pub struct IncrementalScanStream {
     add_skipping: AddSkipping,
     seen_file_keys: HashSet<FileActionKey>,
     live_adds: HashSet<FileActionKey>,
+    /// Adds that would be live but were dropped by `add_skipping`.
+    pruned_adds: HashSet<FileActionKey>,
     removes: HashSet<FileActionKey>,
     errored: bool,
     /// Table root for normalizing paths. `Some` iff adaptiveMetadata is enabled.
@@ -314,6 +317,7 @@ impl Iterator for IncrementalScanStream {
                     &self.add_skipping,
                     &mut self.seen_file_keys,
                     &mut self.live_adds,
+                    &mut self.pruned_adds,
                     &mut self.removes,
                     self.dv_normalization_root.clone(),
                 ) {
@@ -333,6 +337,13 @@ impl IncrementalScanStream {
     /// Drain any unread batches, then return the live file-key sets without applying
     /// cross-snapshot dedup. Consumers can intersect these against whatever base
     /// data structure they prefer.
+    ///
+    /// The summary does not report Adds pruned by [`IncrementalScanBuilder::with_predicate`]. To
+    /// advance a cached base with a predicate, use [`into_summary_against_base_closure`] or
+    /// [`into_summary_against_base_iter`], which also mask base entries whose re-add was pruned.
+    ///
+    /// [`into_summary_against_base_closure`]: Self::into_summary_against_base_closure
+    /// [`into_summary_against_base_iter`]: Self::into_summary_against_base_iter
     ///
     /// # Errors
     /// - [`KernelError::IOError`], [`KernelError::ObjectStore`], or [`KernelError::Reqwest`] on
@@ -361,6 +372,7 @@ impl IncrementalScanStream {
             base_version: self.base_version,
             target_version: self.target_version,
             live_adds: self.live_adds,
+            pruned_adds: self.pruned_adds,
             removes: self.removes,
         })
     }
@@ -389,8 +401,9 @@ impl IncrementalScanStream {
     }
 
     /// Drain any unread batches, then intersect `base_keys` against the live-Add file-key
-    /// set to compute `duplicate_adds` (file keys in the consumer's base listing that the
-    /// range re-adds with new metadata, e.g. OPTIMIZE / liquid clustering re-tag).
+    /// set, including Adds pruned by the predicate, to compute `duplicate_adds` (file keys in the
+    /// consumer's base listing that the range re-adds with new metadata, e.g. OPTIMIZE / liquid
+    /// clustering re-tag).
     ///
     /// Streaming form: accepts borrowed keys from any source (`&HashSet`, `&Vec`, `&[…]`,
     /// `map.keys()`, custom iterator). Kernel streams `base_keys` once and probes the
@@ -415,7 +428,7 @@ impl IncrementalScanStream {
         let summary = self.into_summary()?;
         let duplicate_adds: HashSet<FileActionKey> = base_keys
             .into_iter()
-            .filter(|k| summary.live_adds.contains(*k))
+            .filter(|k| summary.live_adds.contains(*k) || summary.pruned_adds.contains(*k))
             .cloned()
             .collect();
         Ok(IncrementalScanSummaryAgainstBase {
@@ -428,7 +441,7 @@ impl IncrementalScanStream {
 
     /// Predicate form of [`into_summary_against_base_iter`]: pass a closure that answers
     /// "is this key in your base?" Iterates the live-Add set (typically much smaller than
-    /// the base) and calls `base_contains` once per live-Add key.
+    /// the base), including Adds pruned by the predicate, and calls `base_contains` once per key.
     ///
     /// Works with any base shape that supports membership lookup:
     /// - `HashMap<FileActionKey, _>` -> `|k| map.contains_key(k)`
@@ -449,6 +462,7 @@ impl IncrementalScanStream {
         let duplicate_adds: HashSet<FileActionKey> = summary
             .live_adds
             .iter()
+            .chain(&summary.pruned_adds)
             .filter(|k| base_contains(k))
             .cloned()
             .collect();
@@ -541,8 +555,11 @@ pub struct IncrementalScanSummary {
     /// Inclusive upper bound; equals the source snapshot's version.
     pub target_version: Version,
     /// File keys of live Add actions in `(base_version, target_version]` (i.e. Adds whose
-    /// `(path, dv_unique_id)` is still present at `target_version`).
+    /// `(path, dv_unique_id)` is still present at `target_version`), excluding those pruned by
+    /// the predicate.
     pub live_adds: HashSet<FileActionKey>,
+    /// See [`IncrementalScanStream::pruned_adds`].
+    pruned_adds: HashSet<FileActionKey>,
     /// File keys of Remove actions in `(base_version, target_version]`, deduped
     /// first-seen-wins by `(path, dv_unique_id)`.
     pub removes: HashSet<FileActionKey>,
@@ -584,9 +601,10 @@ pub struct IncrementalScanSummaryAgainstBase {
     pub base_version: Version,
     /// Inclusive upper bound; equals the source snapshot's version.
     pub target_version: Version,
-    /// File keys from the live Add stream that also appear in the consumer's base
-    /// listing (metadata-only re-adds, e.g. OPTIMIZE / liquid clustering re-tag).
-    /// The corresponding rows are still in the streamed Adds.
+    /// File keys of live Adds that also appear in the consumer's base listing (metadata-only
+    /// re-adds, e.g. OPTIMIZE / liquid clustering re-tag). The corresponding rows are in the
+    /// streamed Adds, unless the predicate pruned the Add: its new metadata does not match the
+    /// predicate, so the base entry is masked without a replacement.
     pub duplicate_adds: HashSet<FileActionKey>,
     /// File keys of Remove actions in the range. Consumers must union this with
     /// `duplicate_adds` when masking the base.
@@ -619,7 +637,8 @@ impl std::fmt::Debug for IncrementalListingAgainstBase {
 /// When `add_skipping` carries a [`DataSkippingFilter`], a per-row stats mask is computed
 /// once for the batch and AND-ed into the live-Add selection: an Add whose stats prove it
 /// cannot match the predicate is dropped from both the emitted selection vector and the
-/// `live_adds` set, keeping the streamed batches and the summary consistent. A skipped Add
+/// `live_adds` set, keeping the streamed batches and the summary consistent. Its key goes to
+/// `pruned_adds` instead, because it still supersedes a base entry for the same file. A skipped Add
 /// still advances dedup state (its `(path, dv_unique_id)` key is recorded as seen) so an
 /// older duplicate of the same file cannot leak through, matching newest-wins semantics.
 /// Removes are never skipped.
@@ -628,6 +647,7 @@ fn process_batch(
     add_skipping: &AddSkipping,
     seen_file_keys: &mut HashSet<FileActionKey>,
     live_adds: &mut HashSet<FileActionKey>,
+    pruned_adds: &mut HashSet<FileActionKey>,
     removes: &mut HashSet<FileActionKey>,
     dv_normalization_root: Option<Url>,
 ) -> KernelResult<Option<FilteredEngineData>> {
@@ -659,6 +679,7 @@ fn process_batch(
         keep_add: &keep_add,
         adds_sel: &mut adds_sel,
         live_adds,
+        pruned_adds,
         removes,
     };
     visitor.visit_rows_of(batch.as_ref())?;
@@ -695,6 +716,7 @@ struct IncrementalDedupVisitor<'a, 'seen> {
     keep_add: &'a [bool],
     adds_sel: &'a mut [bool],
     live_adds: &'a mut HashSet<FileActionKey>,
+    pruned_adds: &'a mut HashSet<FileActionKey>,
     removes: &'a mut HashSet<FileActionKey>,
 }
 
@@ -756,6 +778,8 @@ impl RowVisitor for IncrementalDedupVisitor<'_, '_> {
                 if self.keep_add[i] {
                     self.adds_sel[i] = true;
                     self.live_adds.insert(key);
+                } else {
+                    self.pruned_adds.insert(key);
                 }
             } else {
                 self.removes.insert(key);

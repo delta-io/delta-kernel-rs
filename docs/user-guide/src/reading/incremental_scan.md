@@ -196,7 +196,9 @@ both `removes` and `duplicate_adds`:
 - `duplicate_adds` masks the stale base entry of each file the range re-added with new
   metadata. Compaction (OPTIMIZE) and liquid clustering re-tag files this way: the file key is
   already in your base, and the range re-adds it, so the base's old row must be evicted in
-  favor of the freshly streamed one.
+  favor of the freshly streamed one. With a predicate, this set also includes re-added files
+  that the predicate pruned. Those have no streamed replacement because their new metadata
+  doesn't match the predicate.
 
 ```rust,no_run
 # extern crate delta_kernel;
